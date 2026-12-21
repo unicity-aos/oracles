@@ -259,6 +259,88 @@ scenario = os.environ.get("RECOVERY_SCENARIO", "stopped")
 if args == ["status", "--json"]:
     if scenario == "status-failed":
         sys.exit(1)
+    if scenario == "status-residual" and not (root / "running").exists():
+        print("aos: runtime status unavailable: could not connect to the local runtime: "
+              "Failed to connect to Astrid daemon. Run astrid start to launch it.; "
+              "stopped runtime contains unexpected state: .aos, bin, etc, keys, log, var, wit",
+              file=sys.stderr)
+        sys.exit(1)
+    if scenario == "status-lock":
+        print("aos: runtime status unavailable: could not connect to the local runtime: "
+              "Failed to connect to Astrid daemon.; runtime lock is still held; "
+              "stopped runtime contains unexpected state: var",
+              file=sys.stderr)
+        sys.exit(1)
+    if scenario == "status-residual-stuck":
+        print("aos: runtime status unavailable: could not connect to the local runtime: "
+              "Failed to connect to Astrid daemon. Run astrid start to launch it.; "
+              "stopped runtime contains unexpected state: var",
+              file=sys.stderr)
+        sys.exit(1)
+    if scenario == "status-timeout":
+        print("aos: runtime status unavailable: connection timed out; "
+              "stopped runtime contains unexpected state: var",
+              file=sys.stderr)
+        sys.exit(1)
+    if scenario == "status-unexpected-only":
+        print("stopped runtime contains unexpected state: bin", file=sys.stderr)
+        sys.exit(1)
+    # Real 2026.10.1 confirm_stopped failures. They share the connect phrase
+    # and do not contain the unexpected-state phrase or a live-runtime phrase,
+    # so dropping that conjunct would start them.
+    if scenario == "status-corrupt-lock":
+        print("aos: runtime status unavailable: could not connect to the local runtime: "
+              "Failed to connect to Astrid daemon. Run astrid start to launch it.; "
+              "runtime lock is not a real regular file",
+              file=sys.stderr)
+        sys.exit(1)
+    if scenario == "status-open-lock":
+        print("aos: runtime status unavailable: could not connect to the local runtime: "
+              "Failed to connect to Astrid daemon. Run astrid start to launch it.; "
+              "could not open runtime lock: Permission denied",
+              file=sys.stderr)
+        sys.exit(1)
+    if scenario == "status-runtime-shape":
+        print("aos: runtime status unavailable: could not connect to the local runtime: "
+              "Failed to connect to Astrid daemon. Run astrid start to launch it.; "
+              "runtime state must be a real directory",
+              file=sys.stderr)
+        sys.exit(1)
+    if scenario == "status-volume-mode":
+        print("aos: runtime status unavailable: could not connect to the local runtime: "
+              "Failed to connect to Astrid daemon. Run astrid start to launch it.; "
+              "astrid.volume must use private mode 0600 (found 0644)",
+              file=sys.stderr)
+        sys.exit(1)
+    # The outer timeout has no connect phrase. This one does, and names the
+    # timeout inside that phrase, so the denylist is what refuses the start.
+    if scenario == "status-connect-timeout":
+        print("aos: runtime status unavailable: could not connect to the local runtime: "
+              "connection timed out; "
+              "stopped runtime contains unexpected state: var",
+              file=sys.stderr)
+        sys.exit(1)
+    if scenario == "status-marker":
+        print("aos: runtime status unavailable: could not connect to the local runtime: "
+              "Failed to connect to Astrid daemon.; "
+              "runtime coordination marker system.pid is still present; "
+              "stopped runtime contains unexpected state: var",
+              file=sys.stderr)
+        sys.exit(1)
+    if scenario == "status-inspect-lock":
+        print("aos: runtime status unavailable: could not connect to the local runtime: "
+              "Failed to connect to Astrid daemon.; "
+              "could not inspect runtime lock: Permission denied; "
+              "stopped runtime contains unexpected state: var",
+              file=sys.stderr)
+        sys.exit(1)
+    if scenario == "status-inspect-marker":
+        print("aos: runtime status unavailable: could not connect to the local runtime: "
+              "Failed to connect to Astrid daemon.; "
+              "could not inspect runtime marker system.pid: Permission denied; "
+              "stopped runtime contains unexpected state: var",
+              file=sys.stderr)
+        sys.exit(1)
     if scenario == "status-invalid":
         print("not JSON"); sys.exit(0)
     if scenario == "status-duplicate":
@@ -348,8 +430,33 @@ else:
         self.assertEqual(value["hookSpecificOutput"]["permissionDecisionReason"], "policy denied")
         self.assertEqual(len(self.calls()), 4)
 
+    def test_residual_home_after_restart_starts_once_before_delivery(self):
+        self.assertEqual(self.invoke("status-residual"), {})
+        calls = self.calls()
+        self.assertEqual(calls[:3], [["status", "--json"],
+                                   ["--principal", "default", "start"],
+                                   ["status", "--json"]])
+        self.assertEqual(calls[3][:3], ["--principal", "claude-code", "hook"])
+        self.assertEqual(len(calls), 4, calls)
+        self.assertNotIn("--ephemeral", calls[1])
+        joined = " ".join(calls[1])
+        self.assertNotIn(".aos", joined)
+        self.assertNotIn("unexpected", joined)
+
+    def test_residual_status_that_stays_unavailable_does_not_deliver(self):
+        value = self.invoke("status-residual-stuck")
+        self.assertEqual(value["decision"], "block")
+        self.assertIn("~/.aos/bin/aos start", value["reason"])
+        self.assertEqual(self.calls(), [["status", "--json"],
+                                      ["--principal", "default", "start"],
+                                      ["status", "--json"]])
+
     def test_failed_or_invalid_status_never_starts_or_delivers(self):
-        for scenario in ("status-failed", "status-invalid", "status-unknown"):
+        for scenario in ("status-failed", "status-invalid", "status-unknown",
+                         "status-lock", "status-timeout", "status-unexpected-only",
+                         "status-corrupt-lock", "status-open-lock", "status-runtime-shape",
+                         "status-volume-mode", "status-connect-timeout", "status-marker",
+                         "status-inspect-lock", "status-inspect-marker"):
             with self.subTest(scenario=scenario):
                 self.log.unlink(missing_ok=True)
                 self.assertEqual(self.invoke(scenario)["decision"], "block")

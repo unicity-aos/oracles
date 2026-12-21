@@ -259,6 +259,32 @@ scenario = os.environ.get("RECOVERY_SCENARIO", "stopped")
 if args == ["status", "--json"]:
     if scenario == "status-failed":
         sys.exit(1)
+    if scenario == "status-residual" and not (root / "running").exists():
+        print("aos: runtime status unavailable: could not connect to the local runtime: "
+              "Failed to connect to Astrid daemon. Run astrid start to launch it.; "
+              "stopped runtime contains unexpected state: .aos, bin, etc, keys, log, var, wit",
+              file=sys.stderr)
+        sys.exit(1)
+    if scenario == "status-lock":
+        print("aos: runtime status unavailable: could not connect to the local runtime: "
+              "Failed to connect to Astrid daemon.; runtime lock is still held; "
+              "stopped runtime contains unexpected state: var",
+              file=sys.stderr)
+        sys.exit(1)
+    if scenario == "status-residual-stuck":
+        print("aos: runtime status unavailable: could not connect to the local runtime: "
+              "Failed to connect to Astrid daemon. Run astrid start to launch it.; "
+              "stopped runtime contains unexpected state: var",
+              file=sys.stderr)
+        sys.exit(1)
+    if scenario == "status-timeout":
+        print("aos: runtime status unavailable: connection timed out; "
+              "stopped runtime contains unexpected state: var",
+              file=sys.stderr)
+        sys.exit(1)
+    if scenario == "status-unexpected-only":
+        print("stopped runtime contains unexpected state: bin", file=sys.stderr)
+        sys.exit(1)
     if scenario == "status-invalid":
         print("not JSON"); sys.exit(0)
     if scenario == "status-duplicate":
@@ -348,8 +374,29 @@ else:
         self.assertEqual(value["hookSpecificOutput"]["permissionDecisionReason"], "policy denied")
         self.assertEqual(len(self.calls()), 4)
 
+    def test_residual_home_after_restart_starts_once_before_delivery(self):
+        self.assertEqual(self.invoke("status-residual"), {})
+        calls = self.calls()
+        self.assertEqual(calls[:3], [["status", "--json"],
+                                   ["--principal", "default", "start"],
+                                   ["status", "--json"]])
+        self.assertEqual(calls[3][:3], ["--principal", "claude-code", "hook"])
+        self.assertNotIn("--ephemeral", calls[1])
+        joined = " ".join(calls[1])
+        self.assertNotIn(".aos", joined)
+        self.assertNotIn("unexpected", joined)
+
+    def test_residual_status_that_stays_unavailable_does_not_deliver(self):
+        value = self.invoke("status-residual-stuck")
+        self.assertEqual(value["decision"], "block")
+        self.assertIn("~/.aos/bin/aos start", value["reason"])
+        self.assertEqual(self.calls(), [["status", "--json"],
+                                      ["--principal", "default", "start"],
+                                      ["status", "--json"]])
+
     def test_failed_or_invalid_status_never_starts_or_delivers(self):
-        for scenario in ("status-failed", "status-invalid", "status-unknown"):
+        for scenario in ("status-failed", "status-invalid", "status-unknown",
+                         "status-lock", "status-timeout", "status-unexpected-only"):
             with self.subTest(scenario=scenario):
                 self.log.unlink(missing_ok=True)
                 self.assertEqual(self.invoke(scenario)["decision"], "block")

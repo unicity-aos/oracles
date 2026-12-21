@@ -336,9 +336,21 @@ render_host_hook_context() {
 }
 
 hook_runtime_state() {
-  runtime_status=$("$AOS" status --json) || return 1
-  printf '%s' "$runtime_status" | python3 -c '
+  runtime_status_out=$(mktemp "${TMPDIR:-/tmp}/aos-runtime-status.XXXXXX") || return 1
+  runtime_status_err=$(mktemp "${TMPDIR:-/tmp}/aos-runtime-status.XXXXXX") || {
+    rm -f "$runtime_status_out"
+    return 1
+  }
+  runtime_status_code=0
+  "$AOS" status --json >"$runtime_status_out" 2>"$runtime_status_err" || runtime_status_code=$?
+  if ! runtime_state_value=$(python3 -c '
 import json, sys
+code = int(sys.argv[1])
+with open(sys.argv[2], encoding="utf-8", errors="replace") as handle:
+    out = handle.read()
+with open(sys.argv[3], encoding="utf-8", errors="replace") as handle:
+    err = handle.read()
+
 def unique_fields(pairs):
     result = {}
     for key, value in pairs:
@@ -346,11 +358,43 @@ def unique_fields(pairs):
             raise ValueError("duplicate runtime status field")
         result[key] = value
     return result
-status = json.load(sys.stdin, object_pairs_hook=unique_fields)
-if not isinstance(status, dict) or status.get("state") not in ("running", "stopped"):
-    sys.exit(1)
-print(status["state"])
-'
+
+if code == 0:
+    try:
+        status = json.loads(out, object_pairs_hook=unique_fields)
+    except (ValueError, json.JSONDecodeError):
+        sys.exit(1)
+    if not isinstance(status, dict) or status.get("state") not in ("running", "stopped"):
+        sys.exit(1)
+    print(status["state"])
+    sys.exit(0)
+
+# AOS 2026.10.1 does not emit {"state":"stopped"} when the socket is gone
+# and the runtime directory still contains a normal Astrid home. That is
+# the post-restart shape. The directory names are not command input.
+# A held lock, coordination marker, timeout, or any other status failure
+# stays fail-closed and is not started from this hook.
+live = (
+    "runtime lock is still held" in err
+    or "coordination marker" in err
+    or "connection timed out" in err
+    or "could not inspect runtime lock" in err
+    or "could not inspect runtime marker" in err
+)
+if (
+    "could not connect to the local runtime" in err
+    and "stopped runtime contains unexpected state:" in err
+    and not live
+):
+    print("stopped")
+    sys.exit(0)
+sys.exit(1)
+' "$runtime_status_code" "$runtime_status_out" "$runtime_status_err"); then
+    rm -f "$runtime_status_out" "$runtime_status_err"
+    return 1
+  fi
+  rm -f "$runtime_status_out" "$runtime_status_err"
+  printf '%s' "$runtime_state_value"
 }
 
 emit_host_hook() {

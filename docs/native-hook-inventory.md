@@ -42,6 +42,12 @@ Status, startup, and the single event delivery share the ten-second deadline.
 Invalid status, startup that leaves the runtime stopped, and unavailable policy
 still refuse the event. A failed start command can recover when the follow-up
 status confirms that another launcher has made the runtime running.
+One unavailable status is still a stopped runtime: AOS 2026.10.1 exits
+non-zero, says it could not connect, and reports `stopped runtime contains
+unexpected state` when the socket is gone but the runtime directory still
+holds a normal Astrid home. The hook starts that runtime once. The names in
+the diagnostic are not command input. A held lock, coordination marker,
+timeout, or any other status failure is not started.
 The refusal includes `~/.aos/bin/aos start` as manual recovery guidance; use
 the configured AOS executable instead when the installation overrides it.
 Passive hooks and other hosts do not request this recovery.

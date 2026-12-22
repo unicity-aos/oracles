@@ -114,6 +114,8 @@ _aos_expected_blake3=""
 _aos_expected_sha256=""
 # shellcheck source=lib-aos-resolve.sh
 . "$RESOLVE"
+# shellcheck source=lib-aos-generation.sh
+. "$HERE/lib-aos-generation.sh"
 
 AOS_HOME_DIR="${AOS_HOME:-$HOME/.aos}"
 ASTRID_WORKSPACE_STATE_DIR=.aos
@@ -141,6 +143,10 @@ printf '%s\n' "$ORACLE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0
   echo "aos-up: plugin snapshot has an invalid Oracle release identity" >&2
   exit 1
 }
+AOS_SNAPSHOT_STALE=0
+if aos_oracle_snapshot_is_stale codex; then
+  AOS_SNAPSHOT_STALE=1
+fi
 
 capsule_ready() {
   # Metadata is daemon-backed. Restore the product runtime before querying it;
@@ -193,6 +199,9 @@ install_lock_reclaimable() {
 }
 
 ensure_codex() {
+  if ! aos_refuse_stale_startup; then
+    return 1
+  fi
   codex_ready && return 0
   [ -x "$INSTALLER" ] || {
     echo "aos-up: could not find this plugin's AOS installer" >&2
@@ -258,6 +267,9 @@ ensure_codex() {
 }
 
 codex_prepare() {
+  if ! aos_refuse_stale_startup; then
+    return 1
+  fi
   if ! codex_ready; then
     aos_enter_product_workspace || {
       echo "aos-up: could not enter the AOS product runtime workspace" >&2
@@ -446,6 +458,15 @@ emit_hook() {
     exit 2
   fi
 
+  if [ "${AOS_SNAPSHOT_STALE:-0}" -eq 1 ]; then
+    tmp="${TMPDIR:-/tmp}/aos-codex-hook.$$.$event.json"
+    trap 'rm -f "$tmp"' EXIT HUP INT TERM
+    cat >"$tmp" || true
+    session_id="$(derive_session_id "$tmp")" || return 1
+    aos_note_stale_host_session codex "$session_id"
+    return 0
+  fi
+
   if ! aos_resolve_apply 2>/dev/null; then
     if [ "$format" = native ] || [ "${ASTRID_CODEX_HOOK_FAIL_CLOSED:-0}" = "1" ]; then
       echo "aos-up: could not resolve the AOS command for the Codex hook" >&2
@@ -623,7 +644,7 @@ if [ "${1:-}" = codex ] && [ "${2:-}" = hook ]; then
   esac
   [ "${AOS_HOOK_OUTPUT_FORMAT:-context}" != json ] || native_hook=1
 fi
-if [ "$native_hook" -eq 0 ] && aos_resolve_apply 2>/dev/null; then
+if [ "${AOS_SNAPSHOT_STALE:-0}" -eq 0 ] && [ "$native_hook" -eq 0 ] && aos_resolve_apply 2>/dev/null; then
   if ! capsule_ready; then
     :
   fi
@@ -631,12 +652,24 @@ fi
 
 if [ "${1:-}" = codex ]; then
   shift
-  aos_enter_product_workspace || {
-    echo "aos-up: could not enter the AOS product runtime workspace" >&2
-    exit 1
-  }
+  # Stale hooks and principal repair must not create or enter the runtime.
+  _aos_skip_workspace=0
+  if [ "${AOS_SNAPSHOT_STALE:-0}" -eq 1 ]; then
+    case "${1:-}" in
+      ensure-principal|session-start|hook) _aos_skip_workspace=1 ;;
+    esac
+  fi
+  if [ "$_aos_skip_workspace" -eq 0 ]; then
+    aos_enter_product_workspace || {
+      echo "aos-up: could not enter the AOS product runtime workspace" >&2
+      exit 1
+    }
+  fi
   case "${1:-}" in
     ensure-principal)
+      if ! aos_refuse_stale_startup; then
+        exit 1
+      fi
       ensure_codex
       exit 0
       ;;
@@ -686,6 +719,10 @@ if [ "${1:-}" = mcp ] && [ "${2:-}" = serve ]; then
   shift 2
   set -- --principal "${ASTRID_PRINCIPAL_ID:-codex-code}" "$@"
   mcp_serve "$@"
+fi
+
+if ! aos_refuse_stale_startup; then
+  exit 1
 fi
 
 if ! aos_resolve_apply; then

@@ -1144,13 +1144,21 @@ capsules_for() {
 # signed product release contains them. These are dependencies, not Oracle
 # assets: the Oracle pack declares the names and the installer resolves bytes
 # only from the active AOS release.
+historical_oracle_without_hook_adapter() {
+  # Published 2026.9.0 and 2026.9.1 predate aos-hook-adapter-oracle and
+  # aos-configure-mcp. An explicit install of those packs keeps that contract.
+  # Later packs, including whatever latest resolves to, do not.
+  case "$ORACLES_VERSION" in
+    2026.9.0|2026.9.1) return 0 ;;
+  esac
+  return 1
+}
+
 aos_capsules_for() {
   case "$1" in
     claude|codex|grok)
       printf '%s\n' 'aos-mcp required'
-      # Published 2026.9.1 predates the hook adapter dependency. Keep its
-      # authenticated pack contract intact; newer packs must include it.
-      if [ "$ORACLES_VERSION" != 2026.9.1 ]; then
+      if ! historical_oracle_without_hook_adapter; then
         printf '%s\n' 'aos-hook-adapter-oracle required'
       fi
       printf '%s\n' \
@@ -1869,7 +1877,7 @@ prepare_plugin_snapshot() {
   if [ -f "$configure_mcp" ]; then
     python3 "$configure_mcp" \
       --installed-root "$AOS_HOME_DIR/extensions/oracles/plugins/$ORACLES_VERSION/plugins/unicity-aos"
-  elif [ "$ORACLES_VERSION" != 2026.9.1 ]; then
+  elif ! historical_oracle_without_hook_adapter; then
     die "plugin snapshot is missing aos-configure-mcp"
   fi
 }

@@ -809,5 +809,113 @@ while :; do :; done
                         pass
 
 
+    def test_explicit_2026_9_0_full_pack_keeps_the_historical_dependency_set(self) -> None:
+        source = (ROOT / "install.sh").read_text().split("\nensure_b3sum\nhosts=", 1)[0]
+        historical = ("2026.9.0", "2026.9.1")
+        for version in (*historical, "2026.10.2"):
+            with self.subTest(version=version, shape="published"):
+                self._assert_full_pack_contract(source, version, include_hook_adapter=version not in historical)
+        with self.subTest(version="2026.10.2", shape="missing-adapter"):
+            result = self._run_full_pack_contract(source, "2026.10.2", include_hook_adapter=False)
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertIn("AOS capsule dependencies are not the expected set", result.stderr)
+
+    def test_explicit_2026_9_0_plugin_only_snapshot_omits_configure_mcp(self) -> None:
+        source = (ROOT / "install.sh").read_text().split("\nensure_b3sum\nhosts=", 1)[0]
+        for version, allowed in (("2026.9.0", True), ("2026.9.1", True), ("2026.10.2", False)):
+            with self.subTest(version=version):
+                result = self._run_plugin_snapshot(source, version)
+                if allowed:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("snapshot-ok", result.stdout)
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("plugin snapshot is missing aos-configure-mcp", result.stderr)
+
+    def _assert_full_pack_contract(self, source: str, version: str, include_hook_adapter: bool) -> None:
+        result = self._run_full_pack_contract(source, version, include_hook_adapter)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pack-ok", result.stdout)
+
+    def _run_full_pack_contract(self, source: str, version: str, include_hook_adapter: bool):
+        with tempfile.TemporaryDirectory(prefix="oracle-hist-pack-") as raw:
+            root = Path(raw).resolve()
+            home = root / "aos"
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            aos = fake_bin / "aos"
+            aos.write_text("#!/bin/sh\nprintf 'Unicity AOS 2026.10.2\\n'\n")
+            aos.chmod(0o700)
+            capsules = ["aos-mcp"]
+            if include_hook_adapter:
+                capsules.append("aos-hook-adapter-oracle")
+            capsules.extend(["aos-skills", "aos-forge"])
+            floor = "2026.9.0" if version == "2026.9.0" else "2026.9.1"
+            lines = [
+                "schema-version = 1",
+                "",
+                "[pack]",
+                'id = "codex-oracle"',
+                'version = "%s"' % version,
+                'host = "codex"',
+                'principal = "codex-code"',
+                'aos-version = ">=%s"' % floor,
+                "",
+            ]
+            for name in capsules:
+                availability = "if-present" if name == "aos-forge" else "required"
+                lines.extend(["[[aos-capsule]]", 'name = "%s"' % name, 'availability = "%s"' % availability, ""])
+            pack = root / "Pack.toml"
+            pack.write_text("\n".join(lines))
+            work = root / "work"
+            work.mkdir()
+            script = source + "\n" + "\n".join([
+                'WORK="$ORACLE_HIST_WORK"',
+                'validate_pack codex codex-code "$ORACLE_HIST_PACK"',
+                "printf 'pack-ok\\n'",
+            ]) + "\n"
+            return subprocess.run(
+                ["sh", "-c", script, "hist", "--oracle-version", version, "--host", "codex", "--yes", "--no-install-aos"],
+                env=dict(os.environ, AOS_HOME=str(home), PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                         ORACLE_HIST_WORK=str(work), ORACLE_HIST_PACK=str(pack)),
+                capture_output=True, text=True, timeout=15)
+
+    def _run_plugin_snapshot(self, source: str, version: str):
+        with tempfile.TemporaryDirectory(prefix="oracle-hist-plugin-") as raw:
+            root = Path(raw).resolve()
+            home = root / "aos"
+            stage_src = root / "plugin-src"
+            required = (
+                ".agents/plugins/marketplace.json",
+                ".claude-plugin/marketplace.json",
+                ".grok-plugin/marketplace.json",
+                "plugins/claude/.claude-plugin/plugin.json",
+                "plugins/grok/.grok-plugin/plugin.json",
+                "plugins/unicity-aos/.codex-plugin/plugin.json",
+            )
+            for relative in required:
+                path = stage_src / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("{}\n")
+            release = root / "release"
+            release.mkdir()
+            archive = release / "aos-oracle-plugins.tar.gz"
+            subprocess.run(["tar", "-czf", str(archive), "-C", str(stage_src), *required], check=True,
+                           env=dict(os.environ, COPYFILE_DISABLE="1"))
+            work = root / "work"
+            work.mkdir()
+            script = source + "\n" + "\n".join([
+                'WORK="$ORACLE_HIST_WORK"',
+                'RELEASE_STAGE="$ORACLE_HIST_RELEASE"',
+                "prepare_plugin_snapshot",
+                "printf 'snapshot-ok\\n'",
+            ]) + "\n"
+            return subprocess.run(
+                ["sh", "-c", script, "hist", "--oracle-version", version, "--host", "codex",
+                 "--plugins-only", "--yes", "--no-install-aos"],
+                env=dict(os.environ, AOS_HOME=str(home), ORACLE_HIST_WORK=str(work), ORACLE_HIST_RELEASE=str(release)),
+                capture_output=True, text=True, timeout=15)
+
+
 if __name__ == "__main__":
     unittest.main()

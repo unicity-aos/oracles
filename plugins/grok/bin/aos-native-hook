@@ -210,9 +210,15 @@ def main():
         payload = sys.stdin.buffer.read(1024 * 1024 + 1)
         if len(payload) > 1024 * 1024:
             raise ValueError("oversized hook input")
-        value = json.loads(payload)
+        try:
+            value = json.loads(payload)
+        except json.JSONDecodeError:
+            value = None
+        # Empty or non-object input still reaches the launcher. Only a stale
+        # pack may succeed without a session; a current pack stays fail-closed.
         if not isinstance(value, dict):
-            raise ValueError("invalid native input")
+            value = {}
+            payload = b"{}\n"
         # Do not expose elicited form values to generic bus subscribers.
         if event == "elicitation_result" and "content" in value:
             value["content"] = {"redacted": True}

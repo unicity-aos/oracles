@@ -462,7 +462,7 @@ emit_hook() {
     tmp="${TMPDIR:-/tmp}/aos-codex-hook.$$.$event.json"
     trap 'rm -f "$tmp"' EXIT HUP INT TERM
     cat >"$tmp" || true
-    session_id="$(derive_session_id "$tmp")" || return 1
+    session_id="$(derive_session_id "$tmp" 2>/dev/null)" || session_id=
     aos_note_stale_host_session codex "$session_id"
     aos_emit_stale_hook_reply "$event"
     return 0

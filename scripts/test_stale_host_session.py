@@ -324,6 +324,56 @@ class StaleHostSession(unittest.TestCase):
                 self.assertFalse(log.exists(), log.read_text() if log.exists() else "")
                 self.assertFalse((home / "runtime").exists(), host)
 
+    def test_stale_native_hook_without_a_session_does_not_deny(self) -> None:
+        payloads = ('{"tool_name":"Bash"}\n', "")
+        for host in HOSTS:
+            for payload in payloads:
+                with self.subTest(host=host, payload=bool(payload)), tempfile.TemporaryDirectory() as scratch:
+                    home, plugin, fake, log = self.stage(
+                        Path(scratch), host, "2026.10.2", "releases/2026.10.3",
+                    )
+                    self.copy_plugin_script(plugin, host, "aos-native-hook")
+                    command = [
+                        sys.executable,
+                        str(plugin / "bin/aos-native-hook"),
+                        host,
+                        "pre_tool_use",
+                    ]
+                    result = self.invoke(
+                        plugin, home, fake, log, (), None,
+                        payload=payload, command=command,
+                    )
+                    self.assertEqual(result.returncode, 0, (host, result.returncode, result.stdout, result.stderr))
+                    self.assertEqual(json.loads(result.stdout), {}, (host, result.stdout))
+                    self.assertEqual(result.stderr.strip(), NOTICE, (host, result.stderr))
+                    self.assertNotIn("could not be checked", result.stdout)
+                    self.assertNotIn("permissionDecision", result.stdout)
+                    self.assertFalse(log.exists(), log.read_text() if log.exists() else "")
+                    self.assertFalse((home / "runtime").exists(), host)
+
+    def test_current_native_hook_without_a_session_still_denies(self) -> None:
+        for payload in ('{"tool_name":"Bash"}\n', ""):
+            with self.subTest(payload=bool(payload)), tempfile.TemporaryDirectory() as scratch:
+                home, plugin, fake, log = self.stage(
+                    Path(scratch), "claude", "2026.10.2", "releases/2026.10.2",
+                )
+                self.copy_plugin_script(plugin, "claude", "aos-native-hook")
+                result = self.invoke(
+                    plugin, home, fake, log, (), None,
+                    payload=payload,
+                    command=[
+                        sys.executable,
+                        str(plugin / "bin/aos-native-hook"),
+                        "claude",
+                        "pre_tool_use",
+                    ],
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("permissionDecision", result.stdout)
+                self.assertIn("deny", result.stdout)
+                self.assertNotIn(NOTICE, result.stderr)
+                self.assertFalse(log.exists(), log.read_text() if log.exists() else "")
+
     def test_current_native_hook_still_reaches_aos(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             home, plugin, fake, log = self.stage(

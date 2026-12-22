@@ -416,12 +416,15 @@ emit_host_hook() {
   tmp=$(mktemp "${TMPDIR:-/tmp}/aos-$host-hook.XXXXXX") || return 1
   trap 'rm -f "$tmp"' EXIT HUP INT TERM
   cat > "$tmp" || true
-  session_id=$(host_session_id "$host" "$tmp") || return 1
+  # Stale packs return before session derivation. A payload with no session
+  # identity must not become a policy denial, and must not call aos.
   if aos_oracle_snapshot_is_stale "$host"; then
+    session_id=$(host_session_id "$host" "$tmp" 2>/dev/null) || session_id=
     aos_note_stale_host_session "$host" "$session_id"
     aos_emit_stale_hook_reply "$event"
     return 0
   fi
+  session_id=$(host_session_id "$host" "$tmp") || return 1
   if ! aos_resolve_apply 2>/dev/null; then
     [ "$format" != native ] && [ "${ASTRID_HOST_HOOK_FAIL_CLOSED:-0}" != "1" ] && return 0
     log "could not resolve the AOS command for the $host hook"

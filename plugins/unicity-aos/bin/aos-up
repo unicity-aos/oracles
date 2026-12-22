@@ -464,6 +464,7 @@ emit_hook() {
     cat >"$tmp" || true
     session_id="$(derive_session_id "$tmp")" || return 1
     aos_note_stale_host_session codex "$session_id"
+    aos_emit_stale_hook_reply "$event"
     return 0
   fi
 

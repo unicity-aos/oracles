@@ -8,10 +8,12 @@ No runtime tools are claimed until that transport completes initialization.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import queue
+import select
 import signal
 import subprocess
 import sys
@@ -48,7 +50,90 @@ def refresh_update_notice():
         pass  # Advisory availability must not block an otherwise usable session.
 
 
+def packaged_host():
+    root = Path(__file__).resolve().parent.parent
+    for host, marker in (
+        ("claude", ".claude-plugin/plugin.json"),
+        ("grok", ".grok-plugin/plugin.json"),
+        ("codex", ".codex-plugin/plugin.json"),
+    ):
+        path = root.joinpath(*marker.split("/"))
+        if path.is_file() and not path.is_symlink():
+            return host, root
+    return "", root
+
+
+def pending_session_id(host):
+    # Same identity aos-up stamps. Do not wait: SessionStart may leave stdin open.
+    explicit = os.environ.get("ASTRID_SESSION_ID", "")
+    if explicit:
+        return explicit
+    try:
+        if sys.stdin.closed or sys.stdin.isatty():
+            return ""
+        ready, _, _ = select.select([sys.stdin], [], [], 0)
+        if not ready:
+            return ""
+        raw = os.read(sys.stdin.fileno(), 1024 * 1024 + 1)
+    except (OSError, ValueError):
+        return ""
+    if not raw or len(raw) > 1024 * 1024:
+        return ""
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    value = next((payload[key] for key in (
+        "session_id", "sessionId", "thread_id", "threadId",
+        "conversation_id", "conversationId",
+    ) if payload.get(key) is not None), None)
+    if not isinstance(value, str) or not value:
+        return ""
+    return host + "-" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def stale_pack_fenced(host, root, session):
+    # True only when the shared library proves this pack is stale. The library
+    # prints the one restart notice. Anything it cannot prove leaves the
+    # advisory update check on its previous path.
+    lib = Path(__file__).resolve().with_name("lib-aos-generation.sh")
+    script = r"""
+    lib=$1
+    host=$2
+    session=$3
+    root=$4
+    . "$lib" || exit 1
+    version_file=$root/.aos-oracle-version
+    if [ ! -f "$version_file" ] || [ -L "$version_file" ]; then
+      exit 1
+    fi
+    ORACLE_VERSION=$(sed -n '1p' "$version_file") || exit 1
+    printf '%s\n' "$ORACLE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$' || exit 1
+    aos_oracle_snapshot_is_stale "$host" || exit 1
+    aos_note_stale_host_session "$host" "$session"
+    exit 0
+"""
+    try:
+        result = subprocess.run(
+            ["sh", "-c", script, "stale", str(lib), host, session, str(root)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=None,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def session_hook(context):
+    host, root = packaged_host()
+    if host and stale_pack_fenced(host, root, pending_session_id(host)):
+        context += " Tell the user: Unicity AOS was upgraded; restart this host session."
+        return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
     notice = cached_update_notice()
     refresh_update_notice()
     if notice:

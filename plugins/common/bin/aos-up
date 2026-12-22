@@ -419,6 +419,7 @@ emit_host_hook() {
   session_id=$(host_session_id "$host" "$tmp") || return 1
   if aos_oracle_snapshot_is_stale "$host"; then
     aos_note_stale_host_session "$host" "$session_id"
+    aos_emit_stale_hook_reply "$event"
     return 0
   fi
   if ! aos_resolve_apply 2>/dev/null; then

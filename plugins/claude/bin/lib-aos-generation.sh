@@ -121,6 +121,17 @@ aos_note_stale_host_session() {
   return 0
 }
 
+# The native wrapper treats empty stdout as a failed policy check and denies
+# the action. A stale hook instead returns this no-objection reply. Direct
+# context hooks stay silent on stdout.
+aos_emit_stale_hook_reply() {
+  [ "${AOS_HOOK_OUTPUT_FORMAT:-}" = json ] || return 0
+  case "$1" in
+    ""|*[!A-Za-z0-9_-]*) return 0 ;;
+  esac
+  printf '{"schema_version":1,"event":"%s","decision":{"skip":false},"context":null}\n' "$1"
+}
+
 # MCP and other non-hook startup. The caller sets AOS_SNAPSHOT_STALE before
 # resolving aos. Each startup process prints the notice; hooks stamp once.
 aos_refuse_stale_startup() {

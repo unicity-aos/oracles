@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 
@@ -258,7 +261,8 @@ class StaleHostSession(unittest.TestCase):
     def invoke(self, plugin: Path, home: Path, fake: Path, log: Path,
                args: tuple[str, ...], session: str | None,
                payload: str = "{}\n", extra: dict[str, str] | None = None,
-               timeout: float = 8) -> subprocess.CompletedProcess[str]:
+               timeout: float = 8,
+               command: list[str] | None = None) -> subprocess.CompletedProcess[str]:
         env = {
             "HOME": str(home.parent),
             "AOS_HOME": str(home),
@@ -277,7 +281,7 @@ class StaleHostSession(unittest.TestCase):
         if extra:
             env.update(extra)
         return subprocess.run(
-            [str(plugin / "bin/aos-up"), *args],
+            command if command is not None else [str(plugin / "bin/aos-up"), *args],
             cwd=home.parent.parent,
             env=env,
             input=payload,
@@ -287,6 +291,122 @@ class StaleHostSession(unittest.TestCase):
             timeout=timeout,
             check=False,
         )
+
+
+
+    def test_registered_native_hooks_notice_once_and_do_not_deny(self) -> None:
+        events = ("user_prompt_submit", "pre_tool_use", "session_start")
+        for host in HOSTS:
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as scratch:
+                home, plugin, fake, log = self.stage(
+                    Path(scratch), host, "2026.10.2", "releases/2026.10.3",
+                )
+                self.copy_plugin_script(plugin, host, "aos-native-hook")
+                for event in events:
+                    session = "sess-native-" + event
+                    command = [sys.executable, str(plugin / "bin/aos-native-hook"), host, event]
+                    first = self.invoke(
+                        plugin, home, fake, log, (), session, command=command,
+                    )
+                    second = self.invoke(
+                        plugin, home, fake, log, (), session, command=command,
+                    )
+                    self.assertEqual(first.returncode, 0, (event, first.stderr))
+                    self.assertEqual(second.returncode, 0, (event, second.stderr))
+                    self.assertEqual(json.loads(first.stdout), {}, event)
+                    self.assertEqual(json.loads(second.stdout), {}, event)
+                    self.assertEqual(first.stderr.strip(), NOTICE, event)
+                    self.assertEqual(second.stderr, "", event)
+                    self.assertNotIn("could not be checked", first.stdout)
+                    self.assertNotIn("could not be delivered", first.stderr)
+                    self.assertNotIn("permissionDecision", first.stdout)
+                    self.assertNotIn('"decision":"block"', first.stdout)
+                self.assertFalse(log.exists(), log.read_text() if log.exists() else "")
+                self.assertFalse((home / "runtime").exists(), host)
+
+    def test_current_native_hook_still_reaches_aos(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            home, plugin, fake, log = self.stage(
+                Path(scratch), "claude", "2026.10.2", "releases/2026.10.2",
+            )
+            self.copy_plugin_script(plugin, "claude", "aos-native-hook")
+            result = self.invoke(
+                plugin, home, fake, log, (), "sess-current",
+                command=[sys.executable, str(plugin / "bin/aos-native-hook"), "claude", "user_prompt_submit"],
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(NOTICE, result.stderr)
+            self.assertIn("status --json", log.read_text())
+            self.assertNotIn("update --check", log.read_text())
+
+    def test_stale_session_start_does_not_call_aos(self) -> None:
+        scripts = {"claude": "aos-mcp-start", "grok": "aos-mcp-start", "codex": "aos-codex-mcp"}
+        for host, script in scripts.items():
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as scratch:
+                home, plugin, fake, log = self.stage(
+                    Path(scratch), host, "2026.10.2", "releases/2026.10.3",
+                )
+                self.install_session_launcher(plugin, host)
+                command = [sys.executable, str(plugin / "bin" / script), "--hook"]
+                first = self.invoke(plugin, home, fake, log, (), "sess-start", payload="", command=command)
+                second = self.invoke(plugin, home, fake, log, (), "sess-start", payload="", command=command)
+                self.assertEqual(first.returncode, 0, first.stderr)
+                self.assertEqual(second.returncode, 0, second.stderr)
+                self.assertEqual(first.stderr.strip(), NOTICE)
+                self.assertEqual(second.stderr, "")
+                for result in (first, second):
+                    output = json.loads(result.stdout)["hookSpecificOutput"]
+                    self.assertEqual(output["hookEventName"], "SessionStart")
+                    self.assertIn("restart this host session", output["additionalContext"])
+                self.assert_no_update_check(home, log)
+                self.assertTrue((home / "cache/oracles/stale-notices" / host / "sess-start").is_dir())
+
+    def test_current_session_start_still_checks_for_updates(self) -> None:
+        for host, script in (("claude", "aos-mcp-start"), ("codex", "aos-codex-mcp")):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as scratch:
+                home, plugin, fake, log = self.stage(
+                    Path(scratch), host, "2026.10.2", "releases/2026.10.2",
+                )
+                self.install_session_launcher(plugin, host)
+                result = self.invoke(
+                    plugin, home, fake, log, (), "sess-current", payload="",
+                    command=[sys.executable, str(plugin / "bin" / script), "--hook"],
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(NOTICE, result.stderr)
+                self.assertNotIn("restart this host session", result.stdout)
+                self.assert_update_check(log)
+
+    def copy_plugin_script(self, plugin: Path, host: str, name: str) -> None:
+        source = ROOT / "plugins" / HOSTS[host]["plugin"] / "bin" / name
+        dest = plugin / "bin" / name
+        shutil.copy(source, dest)
+        dest.chmod(0o755)
+
+    def install_session_launcher(self, plugin: Path, host: str) -> None:
+        for name in ("aos-mcp-start", "aos-update-check", "lib-aos-generation.sh"):
+            self.copy_plugin_script(plugin, host, name)
+        if host == "codex":
+            self.copy_plugin_script(plugin, host, "aos-codex-mcp")
+            marker = plugin / ".codex-plugin"
+            marker.mkdir()
+            (marker / "plugin.json").write_text("{}\n")
+
+    def assert_no_update_check(self, home: Path, log: Path) -> None:
+        time.sleep(3)
+        text = log.read_text() if log.exists() else ""
+        self.assertNotIn("update --check", text)
+        self.assertEqual(text.strip(), "")
+        self.assertFalse((home / "update" / "host-update-check").exists())
+        self.assertFalse((home / "runtime").exists())
+
+    def assert_update_check(self, log: Path) -> None:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if log.exists() and "update --check" in log.read_text():
+                return
+            time.sleep(0.05)
+        self.assertIn("update --check", log.read_text() if log.exists() else "")
 
 
 if __name__ == "__main__":

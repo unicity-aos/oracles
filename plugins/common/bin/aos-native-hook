@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import signal
 import sys
+import tempfile
 
 # Native event, canonical bus event, response semantics. This is also the
 # registration generator's inventory; do not maintain a second JSON-only list.
@@ -228,27 +229,37 @@ def main():
                          and isinstance(child_type, str) and bool(child_type))
         environment = dict(os.environ, AOS_HOOK_OUTPUT_FORMAT="json",
                            AOS_HOOK_RETAIN_SESSION_ROUTE="1" if child_session else "0")
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, start_new_session=True, env=environment) as child:
-            try:
-                output, _ = child.communicate(payload, timeout=2 if mode in ("observe", "context") else 10)
-            except subprocess.TimeoutExpired:
-                # The launcher may be waiting on an AOS subprocess. Retire the
-                # invocation group, not an unrelated persistent daemon.
+        # Stderr is a file, not a pipe. A daemon started by recovery inherits
+        # the launcher's stderr and must not be able to hold the decision open.
+        with tempfile.TemporaryFile() as error_sink:
+            with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=error_sink, start_new_session=True, env=environment) as child:
                 try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                child.communicate()
-                raise
-            if child.returncode:
-                raise ValueError("hook delivery failed")
-        if len(output) > 128 * 1024:
-            raise ValueError("oversized hook output")
-        # Empty output from an old/context-only CLI is not a policy decision.
-        result = native_output(host, event, json.loads(output))
-        if not valid_output(host, event, result):
-            raise ValueError("invalid hook output")
+                    output, _ = child.communicate(payload, timeout=2 if mode in ("observe", "context") else 10)
+                except subprocess.TimeoutExpired:
+                    # The launcher may be waiting on an AOS subprocess. Retire the
+                    # invocation group, not an unrelated persistent daemon.
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    child.communicate()
+                    raise
+                if child.returncode:
+                    raise ValueError("hook delivery failed")
+            if len(output) > 128 * 1024:
+                raise ValueError("oversized hook output")
+            # Empty output from an old/context-only CLI is not a policy decision.
+            result = native_output(host, event, json.loads(output))
+            if not valid_output(host, event, result):
+                raise ValueError("invalid hook output")
+            # One restart notice per host session. Other launcher stderr stays
+            # off the host pipe, as it was before this fence.
+            error_sink.seek(0)
+            error = error_sink.read(128 * 1024)
+            notice = b"aos-up: Unicity AOS was upgraded; restart this host session"
+            if notice in error.splitlines():
+                print(notice.decode(), file=sys.stderr)
     except (OSError, ValueError, subprocess.SubprocessError):
         result = refusal(event, host)
         if mode in ("observe", "context"):

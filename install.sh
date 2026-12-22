@@ -81,7 +81,7 @@ release_install_lock() {
     rm -f "$INSTALL_LOCK"
   fi
   if [ -n "$LOCK_HOLDER_PID" ]; then
-    kill "$LOCK_HOLDER_PID" 2>/dev/null || :
+    kill -KILL "$LOCK_HOLDER_PID" 2>/dev/null || :
     wait "$LOCK_HOLDER_PID" 2>/dev/null || :
     LOCK_HOLDER_PID=""
   fi
@@ -504,7 +504,8 @@ acquire_install_lock() {
   # The flock must not live in this shell. `aos start` daemonizes out of the
   # process group, and SIGKILL cannot run the EXIT trap, so an inherited
   # descriptor keeps the lock until `aos stop`. The holder opens its own
-  # close-on-exec descriptor and exits when this process dies.
+  # close-on-exec descriptor, leaves this process group so a group signal
+  # cannot drop the flock during rollback, and exits when this process dies.
   if have flock; then
     lock_command=flock
   else
@@ -513,9 +514,21 @@ acquire_install_lock() {
   lock_ready=$(mktemp "${TMPDIR:-/tmp}/oracle-install-lock.XXXXXX") \
     || die "could not stage oracle install lock"
   python3 - "$INSTALL_LOCK" "$$" "$lock_command" "$lock_ready" <<'PY' &
-import errno, fcntl, os, select, sys, time
+import errno, fcntl, os, select, signal, sys, time
 path, parent_text, backend, ready_path = sys.argv[1:5]
 parent = int(parent_text)
+
+# Group signals (hangup, interrupt, timeout, killpg) must not drop the flock
+# while the installer trap is still rolling files back. Leave the installer's
+# process group and ignore those signals. The installer stops this holder
+# with SIGKILL, which cannot be caught.
+try:
+    os.setpgrp()
+except OSError:
+    raise SystemExit(2)
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
 def publish():
     temporary = ready_path + ".part"
@@ -529,7 +542,19 @@ def parent_gone():
         os.kill(parent, 0)
     except OSError:
         return True
-    return False
+    # kill(pid, 0) succeeds for a zombie. On Linux that state is visible in
+    # /proc; a missing /proc must not be treated as the parent exiting.
+    if not sys.platform.startswith("linux") or not os.path.isdir("/proc"):
+        return False
+    try:
+        with open(f"/proc/{parent}/stat", "rb") as handle:
+            stat = handle.read()
+    except OSError as error:
+        return error.errno == errno.ENOENT
+    end = stat.rfind(b")")
+    if end < 0 or end + 2 >= len(stat):
+        return False
+    return stat[end + 2:end + 3] in (b"Z", b"X")
 
 flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC
 if hasattr(os, "O_NOFOLLOW"):
@@ -583,9 +608,15 @@ def watch():
             publish()
             poller = select.poll()
             poller.register(pidfd, select.POLLIN)
-            while not parent_gone():
-                poller.poll(1000)
-            return
+            # A readable pidfd means the parent has exited, even while it
+            # remains an unreaped zombie. Do not also require kill(pid, 0)
+            # to fail; that call still succeeds until the parent is reaped.
+            while True:
+                try:
+                    if poller.poll():
+                        return
+                except InterruptedError:
+                    continue
         if ctypes.get_errno() == errno.ESRCH:
             raise SystemExit(0)
     publish()
@@ -619,7 +650,7 @@ PY
     owner=""
     holder_status=0
     if kill -0 "$LOCK_HOLDER_PID" 2>/dev/null; then
-      kill "$LOCK_HOLDER_PID" 2>/dev/null || :
+      kill -KILL "$LOCK_HOLDER_PID" 2>/dev/null || :
     fi
     wait "$LOCK_HOLDER_PID" 2>/dev/null || holder_status=$?
     LOCK_HOLDER_PID=""

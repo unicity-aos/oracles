@@ -1558,6 +1558,40 @@ test -f "$partial_state/granted-codex-code-aos-skills"
 test -f "$partial_state/granted-codex-code-aos-forge"
 test ! -e "$partial_home/extensions/oracles/plugins/$ORACLE_VERSION"
 test "$(readlink "$partial_home/extensions/oracles/codex/current")" = releases/0.2.6
+grep -Fq "could not update managed AOS capsule 'aos-skills' for codex-code to the signed operator distribution" \
+  "$work/managed-partial-codex.out"
+grep -Fq "retained AOS capsule updates: codex-code:aos-mcp" \
+  "$work/managed-partial-codex.out"
+grep -Fq "Oracle receipt and plugin rollback does not undo those AOS capsule updates." \
+  "$work/managed-partial-codex.out"
+if grep -Fq "whole-product rollback" "$work/managed-partial-codex.out"; then
+  echo "partial AOS reconciliation was described as whole-product rollback" >&2
+  exit 1
+fi
+test "$(sed -n '1p' "$partial_state/installed-default-aos-skills")" = "$product_skills_hash"
+if TEST_STATE="$partial_state" AOS_HOME="$partial_home" \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/managed-partial-codex-retry.out" 2>&1
+then
+  :
+else
+  echo "retry after partial managed AOS reconciliation failed" >&2
+  cat "$work/managed-partial-codex-retry.out" >&2
+  exit 1
+fi
+if grep -Fq "retained AOS capsule updates:" "$work/managed-partial-codex-retry.out"; then
+  echo "successful retry reported retained AOS capsule updates" >&2
+  exit 1
+fi
+test "$(sed -n '1p' "$partial_state/installed-codex-code-aos-mcp")" = "$product_mcp_hash"
+test "$(sed -n '1p' "$partial_state/installed-codex-code-aos-skills")" = "$product_skills_hash"
+test "$(sed -n '1p' "$partial_state/installed-codex-code-aos-forge")" = "$product_forge_hash"
+test "$(sed -n '1p' "$partial_state/installed-default-aos-mcp")" = "$product_mcp_hash"
+test "$(sed -n '1p' "$partial_state/installed-default-aos-skills")" = "$product_skills_hash"
+test -f "$partial_state/granted-codex-code-aos-hook-adapter-oracle"
+test -e "$partial_home/extensions/oracles/plugins/$ORACLE_VERSION"
+test -f "$partial_home/extensions/oracles/codex/releases/$ORACLE_VERSION/Receipt.toml"
+test "$(readlink "$partial_home/extensions/oracles/codex/current")" = "releases/$ORACLE_VERSION"
 
 
 for managed_host in claude codex grok; do

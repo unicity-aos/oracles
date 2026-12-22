@@ -46,6 +46,9 @@ NEW_PLUGIN_SNAPSHOT=""
 NEW_RECEIPT=""
 ROLLBACK_RECEIPT_HOST="codex"
 RECEIPT_ROLLBACK_CAPTURED=0
+# AOS distribution updates commit independently of the Oracle receipt.
+# Receipt rollback must not be described as undoing them.
+RETAINED_AOS_UPDATES=""
 PRIOR_CURRENT_EXISTS=0
 PRIOR_CURRENT_TARGET=""
 PRIOR_PACK_LOCK_KIND=""
@@ -143,6 +146,14 @@ cleanup() {
   fi
   if [ "$cleanup_status" -ne 0 ]; then
     mark_transaction_failure
+    # Existing homes keep AOS capsule bytes that already applied. Fresh-home
+    # rollback deletes the home, so there is nothing retained to report.
+    if [ "$ROLLBACK_AOS_HOME" -eq 0 ] && [ -n "$RETAINED_AOS_UPDATES" ]; then
+      printf '%s\n' \
+        "aos-oracles: retained AOS capsule updates: $RETAINED_AOS_UPDATES" >&2
+      printf '%s\n' \
+        "aos-oracles: Oracle receipt and plugin rollback does not undo those AOS capsule updates." >&2
+    fi
   fi
   if [ "$RUNTIME_RESTORE_STOPPED" -eq 1 ]; then
     # Metadata preflight may need a live daemon even when the caller started
@@ -2309,12 +2320,25 @@ reconcile_managed_aos_capsules() {
       || die "signed AOS distribution capsule '$rma_name' does not resolve to the active release"
     say "Updating managed AOS capsule '$rma_name' for $rma_principal to the signed operator distribution..."
     if [ "$ASSUME_YES" -eq 1 ]; then
-      aos --principal "$rma_principal" distro apply --yes --capsule "$rma_name" </dev/null
+      aos --principal "$rma_principal" distro apply --yes --capsule "$rma_name" </dev/null \
+        || die "could not update managed AOS capsule '$rma_name' for $rma_principal to the signed operator distribution"
     elif [ -r /dev/tty ]; then
-      aos --principal "$rma_principal" distro apply --yes --capsule "$rma_name" </dev/tty
+      aos --principal "$rma_principal" distro apply --yes --capsule "$rma_name" </dev/tty \
+        || die "could not update managed AOS capsule '$rma_name' for $rma_principal to the signed operator distribution"
     else
-      aos --principal "$rma_principal" distro apply --yes --capsule "$rma_name"
+      aos --principal "$rma_principal" distro apply --yes --capsule "$rma_name" \
+        || die "could not update managed AOS capsule '$rma_name' for $rma_principal to the signed operator distribution"
     fi
+    case " $RETAINED_AOS_UPDATES " in
+      *" $rma_principal:$rma_name "*) ;;
+      *)
+        if [ -z "$RETAINED_AOS_UPDATES" ]; then
+          RETAINED_AOS_UPDATES="$rma_principal:$rma_name"
+        else
+          RETAINED_AOS_UPDATES="$RETAINED_AOS_UPDATES $rma_principal:$rma_name"
+        fi
+        ;;
+    esac
     load_capsule_record "$rma_principal" "$rma_name" \
       || die "updated AOS capsule '$rma_name' has no readable identity for $rma_principal"
     [ -n "$CAPSULE_SOURCE" ] \

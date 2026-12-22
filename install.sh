@@ -149,10 +149,12 @@ forget_retained_aos_updates() {
   RETAINED_AOS_UPDATES=$fra_kept
 }
 
-# Note every name in a newline list before a default aos command returns. A
-# caught signal does not resume the next line, so the note has to exist first.
-# A normal nonzero return then drops any name whose installed identity is not
-# the signed release, which is what a partial batch actually kept.
+# Note every name in a newline list before a default aos command returns.
+# on_signal exits, so a note after the command would miss an interrupt that
+# already changed the batch. Once the command returns in this shell, drop any
+# name whose installed identity is not the signed release. A nonzero status
+# still fails the caller. A zero status keeps only names that match, so a
+# later identity check does not report an update that did not happen.
 note_listed_default_updates() {
   nld_file=$1
   while IFS= read -r nld_name; do
@@ -164,7 +166,6 @@ note_listed_default_updates() {
 settle_listed_default_updates() {
   sld_file=$1
   sld_status=$2
-  [ "$sld_status" -eq 0 ] && return 0
   sld_release="$AOS_HOME_DIR/releases/$ACTIVE_AOS_VERSION"
   while IFS= read -r sld_name; do
     [ -n "$sld_name" ] || continue
@@ -183,6 +184,9 @@ settle_listed_default_updates() {
       forget_retained_aos_updates default "$sld_name"
     fi
   done < "$sld_file"
+  if [ "$sld_status" -eq 0 ]; then
+    return 0
+  fi
   return 1
 }
 
@@ -2418,10 +2422,10 @@ reconcile_managed_aos_capsules() {
     [ "$rma_release_hash" = "$rma_hash" ] \
       || die "signed AOS distribution capsule '$rma_name' does not resolve to the active release"
     say "Updating managed AOS capsule '$rma_name' for $rma_principal to the signed operator distribution..."
-    # Note the update before apply returns. A caught signal does not resume
-    # the command that follows a foreground child, so a note after success
-    # would miss an apply that already changed the capsule. A normal failure
-    # drops the note again and does not report a capsule that was not updated.
+    # Note the update before apply returns. on_signal exits, so a note after
+    # the child would miss an apply that already changed the capsule. A
+    # nonzero return drops the note. A zero return whose installed identity
+    # is not the signed release drops it too, before that mismatch is reported.
     note_retained_aos_update "$rma_principal" "$rma_name"
     rma_apply_status=0
     if [ "$ASSUME_YES" -eq 1 ]; then
@@ -2438,11 +2442,14 @@ reconcile_managed_aos_capsules() {
       forget_retained_aos_updates "$rma_principal" "$rma_name"
       die "could not update managed AOS capsule '$rma_name' for $rma_principal to the signed operator distribution"
     fi
-    load_capsule_record "$rma_principal" "$rma_name" \
-      || die "updated AOS capsule '$rma_name' has no readable identity for $rma_principal"
-    [ -n "$CAPSULE_SOURCE" ] \
-      && [ "$CAPSULE_HASH" = "$rma_hash" ] \
-      || die "updated AOS capsule '$rma_name' for $rma_principal does not match the signed operator distribution"
+    if ! load_capsule_record "$rma_principal" "$rma_name"; then
+      forget_retained_aos_updates "$rma_principal" "$rma_name"
+      die "updated AOS capsule '$rma_name' has no readable identity for $rma_principal"
+    fi
+    if [ -z "$CAPSULE_SOURCE" ] || [ "$CAPSULE_HASH" != "$rma_hash" ]; then
+      forget_retained_aos_updates "$rma_principal" "$rma_name"
+      die "updated AOS capsule '$rma_name' for $rma_principal does not match the signed operator distribution"
+    fi
   done < "$RESOLVED_AOS_IDENTITIES"
 }
 

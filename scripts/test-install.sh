@@ -317,6 +317,13 @@ case " $* " in
         printf 'error: filtered distro apply incomplete for %s\n' "$capsule" >&2
         exit 1
       fi
+      zero_target=${TEST_DISTRO_ZERO_NO_WRITE:-}
+      if [ -n "$zero_target" ] \
+        && { [ "$zero_target" = "$principal:$capsule" ] \
+          || [ "$zero_target" = "$principal:*" ]; }
+      then
+        continue
+      fi
       source="$AOS_HOME/releases/$version/capsules/$capsule.capsule"
       if [ ! -f "$source" ] && [ -n "${TEST_PRODUCT_ASSETS:-}" ]; then
         source="$TEST_PRODUCT_ASSETS/capsules/$capsule.capsule"
@@ -399,6 +406,9 @@ case " $* " in
     done
     ;;
   *" init "*)
+    if [ "${TEST_INIT_ZERO_NO_WRITE:-0}" -eq 1 ]; then
+      exit 0
+    fi
     version=${TEST_AOS_VERSION:-2026.9.1}
     release="$AOS_HOME/releases/$version"
     [ -f "$release/capsule-assets.txt" ] || exit 92
@@ -1915,6 +1925,147 @@ grep -Fxq "aos-oracles: retained AOS capsule updates: default:aos-skills" \
   "$work/partial-default.out"
 grep -Fq "Oracle receipt and plugin rollback does not undo those AOS capsule updates." \
   "$work/partial-default.out"
+
+# A zero exit that leaves the old hash is not a retained signed update.
+# Refresh and init both return success without writing, then the identity
+# check fails. The notice must not name those unchanged capsules.
+zero_default_state="$work/zero-default-state"
+zero_default_home="$home/zero-default/.aos"
+mkdir -p "$zero_default_state" "$zero_default_home"
+: > "$zero_default_home/runtime-running"
+: > "$zero_default_state/group-codex"
+: > "$zero_default_state/agent-codex-code"
+plant_prior_managed_aos_mcp "$zero_default_home" codex codex-code
+plant_prior_ce_release "$zero_default_home"
+plant_current_ce_release "$zero_default_home"
+write_test_capsule "$zero_default_state" default aos-mcp \
+  "$product_mcp_hash" \
+  "$zero_default_home/releases/2026.9.1/capsules/aos-mcp.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$zero_default_state" default aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-01-03T00:00:00+00:00 2026-01-03T00:00:00+00:00
+write_test_capsule "$zero_default_state" default aos-hook-adapter-oracle \
+  "$product_hook_hash" \
+  "$zero_default_home/releases/2026.9.1/capsules/aos-hook-adapter-oracle.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$zero_default_state" default aos-forge \
+  "$prior_forge_hash" \
+  "aos://capsule/$prior_forge_hash" \
+  2026-01-03T00:00:00+00:00 2026-01-03T00:00:00+00:00
+write_test_capsule "$zero_default_state" codex-code aos-mcp \
+  "$managed_mcp_hash" \
+  "aos://capsule/$managed_mcp_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$zero_default_state" codex-code aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$zero_default_state" codex-code aos-forge \
+  "$prior_forge_hash" \
+  "aos://capsule/$prior_forge_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+: > "$zero_default_state/granted-codex-code-aos-mcp"
+: > "$zero_default_state/granted-codex-code-aos-skills"
+: > "$zero_default_state/granted-codex-code-aos-forge"
+if TEST_STATE="$zero_default_state" AOS_HOME="$zero_default_home" \
+  TEST_DISTRO_ZERO_NO_WRITE='default:*' TEST_INIT_ZERO_NO_WRITE=1 \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/zero-default.out" 2>&1
+then
+  echo "zero-exit default refresh was reported successful" >&2
+  exit 1
+fi
+test "$(sed -n '1p' "$zero_default_state/installed-default-aos-skills")" \
+  = "$prior_skills_hash"
+test "$(sed -n '1p' "$zero_default_state/installed-default-aos-forge")" \
+  = "$prior_forge_hash"
+test "$(sed -n '1p' "$zero_default_state/installed-codex-code-aos-mcp")" \
+  = "$managed_mcp_hash"
+test "$(readlink "$zero_default_home/extensions/oracles/codex/current")" \
+  = releases/0.2.6
+test ! -e "$zero_default_home/extensions/oracles/plugins/$ORACLE_VERSION"
+test ! -e "$zero_default_home/extensions/oracles/.install.lock"
+grep -Fq "signed AOS distribution capsule 'aos-skills' does not resolve to the active release" \
+  "$work/zero-default.out"
+if grep -Fq "retained AOS capsule updates:" "$work/zero-default.out"; then
+  echo "zero-exit default refresh named an unchanged capsule" >&2
+  exit 1
+fi
+if grep -Fq "whole-product rollback" "$work/zero-default.out"; then
+  echo "zero-exit default refresh was described as whole-product rollback" >&2
+  exit 1
+fi
+
+# A host apply that returns zero without writing is the same false report.
+# The following identity check must drop the note before it dies.
+zero_host_state="$work/zero-host-state"
+zero_host_home="$home/zero-host/.aos"
+mkdir -p "$zero_host_state" "$zero_host_home"
+: > "$zero_host_home/runtime-running"
+: > "$zero_host_state/group-codex"
+: > "$zero_host_state/agent-codex-code"
+plant_prior_managed_aos_mcp "$zero_host_home" codex codex-code
+plant_prior_ce_release "$zero_host_home"
+plant_current_ce_release "$zero_host_home"
+write_test_capsule "$zero_host_state" default aos-mcp \
+  "$product_mcp_hash" \
+  "$zero_host_home/releases/2026.9.1/capsules/aos-mcp.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$zero_host_state" default aos-skills \
+  "$product_skills_hash" \
+  "$zero_host_home/releases/2026.9.1/capsules/aos-skills.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$zero_host_state" default aos-hook-adapter-oracle \
+  "$product_hook_hash" \
+  "$zero_host_home/releases/2026.9.1/capsules/aos-hook-adapter-oracle.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$zero_host_state" default aos-forge \
+  "$product_forge_hash" \
+  "$zero_host_home/releases/2026.9.1/capsules/aos-forge.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$zero_host_state" codex-code aos-mcp \
+  "$managed_mcp_hash" \
+  "aos://capsule/$managed_mcp_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$zero_host_state" codex-code aos-skills \
+  "$product_skills_hash" \
+  "aos://capsule/$product_skills_hash" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$zero_host_state" codex-code aos-forge \
+  "$product_forge_hash" \
+  "aos://capsule/$product_forge_hash" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+: > "$zero_host_state/granted-codex-code-aos-mcp"
+: > "$zero_host_state/granted-codex-code-aos-skills"
+: > "$zero_host_state/granted-codex-code-aos-forge"
+if TEST_STATE="$zero_host_state" AOS_HOME="$zero_host_home" \
+  TEST_DISTRO_ZERO_NO_WRITE=codex-code:aos-mcp \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/zero-host.out" 2>&1
+then
+  echo "zero-exit host apply was reported successful" >&2
+  exit 1
+fi
+test "$(sed -n '1p' "$zero_host_state/installed-codex-code-aos-mcp")" \
+  = "$managed_mcp_hash"
+test "$(sed -n '1p' "$zero_host_state/installed-default-aos-skills")" \
+  = "$product_skills_hash"
+test "$(readlink "$zero_host_home/extensions/oracles/codex/current")" \
+  = releases/0.2.6
+test ! -e "$zero_host_home/extensions/oracles/plugins/$ORACLE_VERSION"
+test ! -e "$zero_host_home/extensions/oracles/.install.lock"
+grep -Fq "updated AOS capsule 'aos-mcp' for codex-code does not match the signed operator distribution" \
+  "$work/zero-host.out"
+if grep -Fq "retained AOS capsule updates:" "$work/zero-host.out"; then
+  echo "zero-exit host apply named an unchanged capsule" >&2
+  exit 1
+fi
+if grep -Fq "whole-product rollback" "$work/zero-host.out"; then
+  echo "zero-exit host apply was described as whole-product rollback" >&2
+  exit 1
+fi
 
 # An interrupt after a host capsule apply still names that capsule. The shell
 # does not resume the installer after the foreground command, and the receipt

@@ -46,6 +46,9 @@ NEW_PLUGIN_SNAPSHOT=""
 NEW_RECEIPT=""
 ROLLBACK_RECEIPT_HOST="codex"
 RECEIPT_ROLLBACK_CAPTURED=0
+# AOS distribution updates commit independently of the Oracle receipt.
+# Receipt rollback must not be described as undoing them.
+RETAINED_AOS_UPDATES=""
 PRIOR_CURRENT_EXISTS=0
 PRIOR_CURRENT_TARGET=""
 PRIOR_PACK_LOCK_KIND=""
@@ -103,6 +106,90 @@ mark_host_committed() {
   esac
 }
 
+note_retained_aos_update() {
+  nra_token="$1:$2"
+  case " $RETAINED_AOS_UPDATES " in
+    *" $nra_token "*) return 0 ;;
+  esac
+  if [ -z "$RETAINED_AOS_UPDATES" ]; then
+    RETAINED_AOS_UPDATES=$nra_token
+  else
+    RETAINED_AOS_UPDATES="$RETAINED_AOS_UPDATES $nra_token"
+  fi
+}
+
+# Drop one principal:capsule token, or every token for a principal when the
+# capsule name is empty. A committed host receipt is no longer a rollback, so
+# its capsules must leave the retained-update warning.
+forget_retained_aos_updates() {
+  fra_principal=$1
+  fra_name=${2:-}
+  fra_rest=$RETAINED_AOS_UPDATES
+  fra_kept=""
+  while [ -n "$fra_rest" ]; do
+    fra_entry=${fra_rest%% *}
+    fra_rest=${fra_rest#"$fra_entry"}
+    fra_rest=${fra_rest# }
+    fra_drop=0
+    if [ -n "$fra_name" ]; then
+      [ "$fra_entry" = "$fra_principal:$fra_name" ] && fra_drop=1
+    else
+      case "$fra_entry" in
+        "$fra_principal":*) fra_drop=1 ;;
+      esac
+    fi
+    if [ "$fra_drop" -eq 0 ]; then
+      if [ -z "$fra_kept" ]; then
+        fra_kept=$fra_entry
+      else
+        fra_kept="$fra_kept $fra_entry"
+      fi
+    fi
+  done
+  RETAINED_AOS_UPDATES=$fra_kept
+}
+
+# Note every name in a newline list before a default aos command returns.
+# on_signal exits, so a note after the command would miss an interrupt that
+# already changed the batch. Once the command returns in this shell, drop any
+# name whose installed identity is not the signed release. A nonzero status
+# still fails the caller. A zero status keeps only names that match, so a
+# later identity check does not report an update that did not happen.
+note_listed_default_updates() {
+  nld_file=$1
+  while IFS= read -r nld_name; do
+    [ -n "$nld_name" ] || continue
+    note_retained_aos_update default "$nld_name"
+  done < "$nld_file"
+}
+
+settle_listed_default_updates() {
+  sld_file=$1
+  sld_status=$2
+  sld_release="$AOS_HOME_DIR/releases/$ACTIVE_AOS_VERSION"
+  while IFS= read -r sld_name; do
+    [ -n "$sld_name" ] || continue
+    sld_artifact="$sld_release/capsules/$sld_name.capsule"
+    sld_kept=0
+    if [ -f "$sld_artifact" ] && [ ! -L "$sld_artifact" ]; then
+      sld_hash=$(release_capsule_wasm_blake3 "$sld_artifact" "$sld_name") \
+        || sld_hash=""
+      if [ -n "$sld_hash" ] && load_capsule_record default "$sld_name"; then
+        if [ -n "$CAPSULE_SOURCE" ] && [ "$CAPSULE_HASH" = "$sld_hash" ]; then
+          sld_kept=1
+        fi
+      fi
+    fi
+    if [ "$sld_kept" -eq 0 ]; then
+      forget_retained_aos_updates default "$sld_name"
+    fi
+  done < "$sld_file"
+  if [ "$sld_status" -eq 0 ]; then
+    return 0
+  fi
+  return 1
+}
+
 # Plugin registration can commit before the receipt pointers are published.
 mark_receipt_committed() {
   mark_host_committed "$1"
@@ -111,6 +198,7 @@ mark_receipt_committed() {
     *) COMMITTED_RECEIPT_HOSTS="$COMMITTED_RECEIPT_HOSTS $1" ;;
   esac
   RECEIPT_ROLLBACK_CAPTURED=0
+  forget_retained_aos_updates "$(principal_for "$1")"
 }
 
 restore_runtime_state() {
@@ -141,8 +229,18 @@ cleanup() {
     kill "$DOWNLOAD_PID" 2>/dev/null || :
     wait "$DOWNLOAD_PID" 2>/dev/null || :
   fi
-  if [ "$cleanup_status" -ne 0 ]; then
+  # Decide before rollback clears ROLLBACK_AOS_HOME. A signal marks the
+  # transaction failed and then enters cleanup at status 0, so the notice
+  # cannot depend on the entry status alone. Print only after rollback and
+  # unlock: an unguarded write here would abort the trap when stderr is closed.
+  report_retained_aos_updates=0
+  if [ "$cleanup_status" -ne 0 ] || [ "$TRANSACTION_FAILED" -eq 1 ]; then
     mark_transaction_failure
+    # Existing homes keep AOS capsule bytes that already applied. Fresh-home
+    # rollback deletes the home, so there is nothing retained to report.
+    if [ "$ROLLBACK_AOS_HOME" -eq 0 ] && [ -n "$RETAINED_AOS_UPDATES" ]; then
+      report_retained_aos_updates=1
+    fi
   fi
   if [ "$RUNTIME_RESTORE_STOPPED" -eq 1 ]; then
     # Metadata preflight may need a live daemon even when the caller started
@@ -200,6 +298,12 @@ cleanup() {
   [ -z "$RECEIPT_STAGE" ] || rm -rf "$RECEIPT_STAGE"
   [ -z "$WORK" ] || rm -rf "$WORK"
   release_install_lock
+  if [ "$report_retained_aos_updates" -eq 1 ]; then
+    printf '%s\n' \
+      "aos-oracles: retained AOS capsule updates: $RETAINED_AOS_UPDATES" >&2 || :
+    printf '%s\n' \
+      "aos-oracles: Oracle receipt and plugin rollback does not undo those AOS capsule updates." >&2 || :
+  fi
   TRANSACTION_FAILED=0
 }
 
@@ -2190,7 +2294,11 @@ resolve_aos_capsules() {
       set -- "$@" --capsule "$rac_name"
     done < "$rac_refresh"
     say "Refreshing prior AOS dependencies from the signed product distribution..."
-    "$@" </dev/null || die "could not refresh the signed Unicity AOS operator distribution"
+    note_listed_default_updates "$rac_refresh"
+    rac_refresh_status=0
+    "$@" </dev/null || rac_refresh_status=$?
+    settle_listed_default_updates "$rac_refresh" "$rac_refresh_status" \
+      || die "could not refresh the signed Unicity AOS operator distribution"
   fi
 
   # The default principal is the authenticated source for host grants. If its
@@ -2198,6 +2306,8 @@ resolve_aos_capsules() {
   # reconcile the entire signed distribution in one AOS-owned transaction.
   # Never approve or install one capsule at a time here.
   rac_apply=0
+  rac_init="$WORK/init-default.aos-capsules"
+  : > "$rac_init"
   while read -r rac_name rac_availability rac_extra; do
     [ -n "$rac_name" ] || continue
     [ -z "${rac_extra:-}" ] || die "invalid AOS capsule dependency record"
@@ -2211,12 +2321,16 @@ resolve_aos_capsules() {
       || [ "$CAPSULE_HASH" != "$rac_release_hash" ]
     then
       rac_apply=1
+      printf '%s\n' "$rac_name" >> "$rac_init"
     fi
   done < "$CURRENT_AOS_CAPSULES"
 
   if [ "$rac_apply" -eq 1 ]; then
     say "Reconciling the signed Unicity AOS operator distribution..."
-    aos --principal default init --yes </dev/null \
+    note_listed_default_updates "$rac_init"
+    rac_init_status=0
+    aos --principal default init --yes </dev/null || rac_init_status=$?
+    settle_listed_default_updates "$rac_init" "$rac_init_status" \
       || die "could not reconcile the signed Unicity AOS operator distribution"
   fi
 
@@ -2308,18 +2422,34 @@ reconcile_managed_aos_capsules() {
     [ "$rma_release_hash" = "$rma_hash" ] \
       || die "signed AOS distribution capsule '$rma_name' does not resolve to the active release"
     say "Updating managed AOS capsule '$rma_name' for $rma_principal to the signed operator distribution..."
+    # Note the update before apply returns. on_signal exits, so a note after
+    # the child would miss an apply that already changed the capsule. A
+    # nonzero return drops the note. A zero return whose installed identity
+    # is not the signed release drops it too, before that mismatch is reported.
+    note_retained_aos_update "$rma_principal" "$rma_name"
+    rma_apply_status=0
     if [ "$ASSUME_YES" -eq 1 ]; then
-      aos --principal "$rma_principal" distro apply --yes --capsule "$rma_name" </dev/null
+      aos --principal "$rma_principal" distro apply --yes --capsule "$rma_name" </dev/null \
+        || rma_apply_status=$?
     elif [ -r /dev/tty ]; then
-      aos --principal "$rma_principal" distro apply --yes --capsule "$rma_name" </dev/tty
+      aos --principal "$rma_principal" distro apply --yes --capsule "$rma_name" </dev/tty \
+        || rma_apply_status=$?
     else
-      aos --principal "$rma_principal" distro apply --yes --capsule "$rma_name"
+      aos --principal "$rma_principal" distro apply --yes --capsule "$rma_name" \
+        || rma_apply_status=$?
     fi
-    load_capsule_record "$rma_principal" "$rma_name" \
-      || die "updated AOS capsule '$rma_name' has no readable identity for $rma_principal"
-    [ -n "$CAPSULE_SOURCE" ] \
-      && [ "$CAPSULE_HASH" = "$rma_hash" ] \
-      || die "updated AOS capsule '$rma_name' for $rma_principal does not match the signed operator distribution"
+    if [ "$rma_apply_status" -ne 0 ]; then
+      forget_retained_aos_updates "$rma_principal" "$rma_name"
+      die "could not update managed AOS capsule '$rma_name' for $rma_principal to the signed operator distribution"
+    fi
+    if ! load_capsule_record "$rma_principal" "$rma_name"; then
+      forget_retained_aos_updates "$rma_principal" "$rma_name"
+      die "updated AOS capsule '$rma_name' has no readable identity for $rma_principal"
+    fi
+    if [ -z "$CAPSULE_SOURCE" ] || [ "$CAPSULE_HASH" != "$rma_hash" ]; then
+      forget_retained_aos_updates "$rma_principal" "$rma_name"
+      die "updated AOS capsule '$rma_name' for $rma_principal does not match the signed operator distribution"
+    fi
   done < "$RESOLVED_AOS_IDENTITIES"
 }
 

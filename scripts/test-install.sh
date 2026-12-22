@@ -311,9 +311,18 @@ case " $* " in
           "$capsule" >&2
         exit 1
       fi
-      if [ "${TEST_FAIL_DISTRO_CAPSULE:-}" = "$capsule" ]; then
+      if [ "${TEST_FAIL_DISTRO_CAPSULE:-}" = "$capsule" ] \
+        && [ "$principal" = "${TEST_FAIL_DISTRO_PRINCIPAL:-$principal}" ]
+      then
         printf 'error: filtered distro apply incomplete for %s\n' "$capsule" >&2
         exit 1
+      fi
+      zero_target=${TEST_DISTRO_ZERO_NO_WRITE:-}
+      if [ -n "$zero_target" ] \
+        && { [ "$zero_target" = "$principal:$capsule" ] \
+          || [ "$zero_target" = "$principal:*" ]; }
+      then
+        continue
       fi
       source="$AOS_HOME/releases/$version/capsules/$capsule.capsule"
       if [ ! -f "$source" ] && [ -n "${TEST_PRODUCT_ASSETS:-}" ]; then
@@ -329,6 +338,10 @@ case " $* " in
       installed=$(sed -n '3p' "$record")
       printf '%s\n%s\n%s\n%s\n' "$hash" "$source" "$installed" \
         '2026-09-17T00:00:00+00:00' > "$record"
+      if [ "${TEST_SIGNAL_AFTER_DISTRO:-}" = "$principal:$capsule" ]; then
+        kill -INT "$PPID" || true
+        sleep 1
+      fi
     done
     ;;
   *" capsule install "*)
@@ -393,6 +406,9 @@ case " $* " in
     done
     ;;
   *" init "*)
+    if [ "${TEST_INIT_ZERO_NO_WRITE:-0}" -eq 1 ]; then
+      exit 0
+    fi
     version=${TEST_AOS_VERSION:-2026.9.1}
     release="$AOS_HOME/releases/$version"
     [ -f "$release/capsule-assets.txt" ] || exit 92
@@ -419,6 +435,10 @@ case " $* " in
       : > "$TEST_STATE/default-initialized"
       mkdir -p "$AOS_HOME/runtime/etc/profiles"
       : > "$AOS_HOME/runtime/etc/profiles/default.toml"
+    fi
+    if [ "${TEST_SIGNAL_AFTER_INIT:-0}" -eq 1 ]; then
+      kill -INT "$PPID" || true
+      sleep 1
     fi
     ;;
 esac
@@ -448,6 +468,10 @@ if [ -n "${TEST_PLUGIN_STATE:-}" ]; then
 fi
 if [ "${1:-}" = plugin ] && [ "${2:-}" = marketplace ] && [ "${3:-}" = add ]; then
   printf '%s\n' "${4:-}" > "$TEST_STATE/codex-marketplace-root"
+fi
+if [ "${TEST_SIGNAL_AFTER_PLUGIN:-}" = codex ] && [ "${1:-}" = plugin ]; then
+  kill -TERM "$PPID" || true
+  sleep 1
 fi
 [ "${TEST_FAIL_PLUGIN:-0}" -eq 0 ] || exit 70
 EOF
@@ -1558,7 +1582,812 @@ test -f "$partial_state/granted-codex-code-aos-skills"
 test -f "$partial_state/granted-codex-code-aos-forge"
 test ! -e "$partial_home/extensions/oracles/plugins/$ORACLE_VERSION"
 test "$(readlink "$partial_home/extensions/oracles/codex/current")" = releases/0.2.6
+grep -Fq "could not update managed AOS capsule 'aos-skills' for codex-code to the signed operator distribution" \
+  "$work/managed-partial-codex.out"
+grep -Fxq "aos-oracles: retained AOS capsule updates: codex-code:aos-mcp" \
+  "$work/managed-partial-codex.out"
+grep -Fq "Oracle receipt and plugin rollback does not undo those AOS capsule updates." \
+  "$work/managed-partial-codex.out"
+if grep -Fq "whole-product rollback" "$work/managed-partial-codex.out"; then
+  echo "partial AOS reconciliation was described as whole-product rollback" >&2
+  exit 1
+fi
+test "$(sed -n '1p' "$partial_state/installed-default-aos-skills")" = "$product_skills_hash"
+if TEST_STATE="$partial_state" AOS_HOME="$partial_home" \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/managed-partial-codex-retry.out" 2>&1
+then
+  :
+else
+  echo "retry after partial managed AOS reconciliation failed" >&2
+  cat "$work/managed-partial-codex-retry.out" >&2
+  exit 1
+fi
+if grep -Fq "retained AOS capsule updates:" "$work/managed-partial-codex-retry.out"; then
+  echo "successful retry reported retained AOS capsule updates" >&2
+  exit 1
+fi
+test "$(sed -n '1p' "$partial_state/installed-codex-code-aos-mcp")" = "$product_mcp_hash"
+test "$(sed -n '1p' "$partial_state/installed-codex-code-aos-skills")" = "$product_skills_hash"
+test "$(sed -n '1p' "$partial_state/installed-codex-code-aos-forge")" = "$product_forge_hash"
+test "$(sed -n '1p' "$partial_state/installed-default-aos-mcp")" = "$product_mcp_hash"
+test "$(sed -n '1p' "$partial_state/installed-default-aos-skills")" = "$product_skills_hash"
+test -f "$partial_state/granted-codex-code-aos-hook-adapter-oracle"
+test -e "$partial_home/extensions/oracles/plugins/$ORACLE_VERSION"
+test -f "$partial_home/extensions/oracles/codex/releases/$ORACLE_VERSION/Receipt.toml"
+test "$(readlink "$partial_home/extensions/oracles/codex/current")" = "releases/$ORACLE_VERSION"
 
+# A default-principal refresh commits before the host principal is reconciled.
+# The failure must name that default capsule, and must not name a host capsule
+# whose apply returned nonzero.
+default_retain_state="$work/default-retain-state"
+default_retain_home="$home/default-retain/.aos"
+mkdir -p "$default_retain_state" "$default_retain_home"
+: > "$default_retain_home/runtime-running"
+: > "$default_retain_state/group-codex"
+: > "$default_retain_state/agent-codex-code"
+plant_prior_managed_aos_mcp "$default_retain_home" codex codex-code
+plant_prior_ce_release "$default_retain_home"
+plant_current_ce_release "$default_retain_home"
+write_test_capsule "$default_retain_state" default aos-mcp \
+  "$product_mcp_hash" \
+  "$default_retain_home/releases/2026.9.1/capsules/aos-mcp.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$default_retain_state" default aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-01-03T00:00:00+00:00 2026-01-03T00:00:00+00:00
+write_test_capsule "$default_retain_state" default aos-hook-adapter-oracle \
+  "$product_hook_hash" \
+  "$default_retain_home/releases/2026.9.1/capsules/aos-hook-adapter-oracle.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$default_retain_state" default aos-forge \
+  "$product_forge_hash" \
+  "$default_retain_home/releases/2026.9.1/capsules/aos-forge.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$default_retain_state" codex-code aos-mcp \
+  "$managed_mcp_hash" \
+  "aos://capsule/$managed_mcp_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$default_retain_state" codex-code aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$default_retain_state" codex-code aos-forge \
+  "$prior_forge_hash" \
+  "aos://capsule/$prior_forge_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+: > "$default_retain_state/granted-codex-code-aos-mcp"
+: > "$default_retain_state/granted-codex-code-aos-skills"
+: > "$default_retain_state/granted-codex-code-aos-forge"
+if TEST_STATE="$default_retain_state" AOS_HOME="$default_retain_home" \
+  TEST_FAIL_DISTRO_CAPSULE=aos-mcp \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/default-retain.out" 2>&1
+then
+  echo "default refresh followed by a host failure was reported successful" >&2
+  exit 1
+fi
+test "$(sed -n '1p' "$default_retain_state/installed-default-aos-skills")" \
+  = "$product_skills_hash"
+test "$(sed -n '1p' "$default_retain_state/installed-codex-code-aos-mcp")" \
+  = "$managed_mcp_hash"
+test "$(readlink "$default_retain_home/extensions/oracles/codex/current")" \
+  = releases/0.2.6
+test ! -e "$default_retain_home/extensions/oracles/plugins/$ORACLE_VERSION"
+grep -Fxq "aos-oracles: retained AOS capsule updates: default:aos-skills" \
+  "$work/default-retain.out"
+grep -Fq "Oracle receipt and plugin rollback does not undo those AOS capsule updates." \
+  "$work/default-retain.out"
+if grep -Fq "whole-product rollback" "$work/default-retain.out"; then
+  echo "default refresh retention was described as whole-product rollback" >&2
+  exit 1
+fi
+
+# init of a missing default capsule is retained even when the later host apply
+# fails. Capsules that already matched the signed release are not renamed.
+init_retain_state="$work/init-retain-state"
+init_retain_home="$home/init-retain/.aos"
+mkdir -p "$init_retain_state" "$init_retain_home"
+: > "$init_retain_home/runtime-running"
+: > "$init_retain_state/group-codex"
+: > "$init_retain_state/agent-codex-code"
+plant_prior_managed_aos_mcp "$init_retain_home" codex codex-code
+plant_prior_ce_release "$init_retain_home"
+plant_current_ce_release "$init_retain_home"
+write_test_capsule "$init_retain_state" default aos-mcp \
+  "$product_mcp_hash" \
+  "$init_retain_home/releases/2026.9.1/capsules/aos-mcp.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$init_retain_state" default aos-skills \
+  "$product_skills_hash" \
+  "$init_retain_home/releases/2026.9.1/capsules/aos-skills.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$init_retain_state" default aos-hook-adapter-oracle \
+  "$product_hook_hash" \
+  "$init_retain_home/releases/2026.9.1/capsules/aos-hook-adapter-oracle.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$init_retain_state" codex-code aos-mcp \
+  "$managed_mcp_hash" \
+  "aos://capsule/$managed_mcp_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$init_retain_state" codex-code aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$init_retain_state" codex-code aos-forge \
+  "$prior_forge_hash" \
+  "aos://capsule/$prior_forge_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+: > "$init_retain_state/granted-codex-code-aos-mcp"
+: > "$init_retain_state/granted-codex-code-aos-skills"
+: > "$init_retain_state/granted-codex-code-aos-forge"
+if TEST_STATE="$init_retain_state" AOS_HOME="$init_retain_home" \
+  TEST_FAIL_DISTRO_CAPSULE=aos-mcp \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/init-retain.out" 2>&1
+then
+  echo "default init followed by a host failure was reported successful" >&2
+  exit 1
+fi
+test "$(sed -n '1p' "$init_retain_state/installed-default-aos-forge")" \
+  = "$product_forge_hash"
+test "$(sed -n '1p' "$init_retain_state/installed-codex-code-aos-mcp")" \
+  = "$managed_mcp_hash"
+test "$(readlink "$init_retain_home/extensions/oracles/codex/current")" \
+  = releases/0.2.6
+grep -Fxq "aos-oracles: retained AOS capsule updates: default:aos-forge" \
+  "$work/init-retain.out"
+
+# An interrupt during the default refresh still names that capsule. The note is
+# recorded before distro apply returns, because the trap does not resume.
+default_signal_state="$work/default-signal-state"
+default_signal_home="$home/default-signal/.aos"
+mkdir -p "$default_signal_state" "$default_signal_home"
+: > "$default_signal_home/runtime-running"
+: > "$default_signal_state/group-codex"
+: > "$default_signal_state/agent-codex-code"
+plant_prior_managed_aos_mcp "$default_signal_home" codex codex-code
+plant_prior_ce_release "$default_signal_home"
+plant_current_ce_release "$default_signal_home"
+write_test_capsule "$default_signal_state" default aos-mcp \
+  "$product_mcp_hash" \
+  "$default_signal_home/releases/2026.9.1/capsules/aos-mcp.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$default_signal_state" default aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-01-03T00:00:00+00:00 2026-01-03T00:00:00+00:00
+write_test_capsule "$default_signal_state" default aos-hook-adapter-oracle \
+  "$product_hook_hash" \
+  "$default_signal_home/releases/2026.9.1/capsules/aos-hook-adapter-oracle.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$default_signal_state" default aos-forge \
+  "$product_forge_hash" \
+  "$default_signal_home/releases/2026.9.1/capsules/aos-forge.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$default_signal_state" codex-code aos-mcp \
+  "$managed_mcp_hash" \
+  "aos://capsule/$managed_mcp_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$default_signal_state" codex-code aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$default_signal_state" codex-code aos-forge \
+  "$prior_forge_hash" \
+  "aos://capsule/$prior_forge_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+: > "$default_signal_state/granted-codex-code-aos-mcp"
+: > "$default_signal_state/granted-codex-code-aos-skills"
+: > "$default_signal_state/granted-codex-code-aos-forge"
+set +e
+TEST_STATE="$default_signal_state" AOS_HOME="$default_signal_home" \
+  TEST_SIGNAL_AFTER_DISTRO=default:aos-skills \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/default-signal.out" 2>&1
+default_signal_rc=$?
+set -e
+test "$default_signal_rc" -eq 130
+test "$(sed -n '1p' "$default_signal_state/installed-default-aos-skills")" \
+  = "$product_skills_hash"
+test "$(sed -n '1p' "$default_signal_state/installed-codex-code-aos-mcp")" \
+  = "$managed_mcp_hash"
+test "$(readlink "$default_signal_home/extensions/oracles/codex/current")" \
+  = releases/0.2.6
+test ! -e "$default_signal_home/extensions/oracles/plugins/$ORACLE_VERSION"
+test ! -e "$default_signal_home/extensions/oracles/.install.lock"
+grep -Fxq "aos-oracles: retained AOS capsule updates: default:aos-skills" \
+  "$work/default-signal.out"
+grep -Fq "Oracle receipt and plugin rollback does not undo those AOS capsule updates." \
+  "$work/default-signal.out"
+
+# An interrupt during default init still names the capsule init already wrote.
+init_signal_state="$work/init-signal-state"
+init_signal_home="$home/init-signal/.aos"
+mkdir -p "$init_signal_state" "$init_signal_home"
+: > "$init_signal_home/runtime-running"
+: > "$init_signal_state/group-codex"
+: > "$init_signal_state/agent-codex-code"
+plant_prior_managed_aos_mcp "$init_signal_home" codex codex-code
+plant_prior_ce_release "$init_signal_home"
+plant_current_ce_release "$init_signal_home"
+write_test_capsule "$init_signal_state" default aos-mcp \
+  "$product_mcp_hash" \
+  "$init_signal_home/releases/2026.9.1/capsules/aos-mcp.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$init_signal_state" default aos-skills \
+  "$product_skills_hash" \
+  "$init_signal_home/releases/2026.9.1/capsules/aos-skills.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$init_signal_state" default aos-hook-adapter-oracle \
+  "$product_hook_hash" \
+  "$init_signal_home/releases/2026.9.1/capsules/aos-hook-adapter-oracle.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$init_signal_state" codex-code aos-mcp \
+  "$managed_mcp_hash" \
+  "aos://capsule/$managed_mcp_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$init_signal_state" codex-code aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$init_signal_state" codex-code aos-forge \
+  "$prior_forge_hash" \
+  "aos://capsule/$prior_forge_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+: > "$init_signal_state/granted-codex-code-aos-mcp"
+: > "$init_signal_state/granted-codex-code-aos-skills"
+: > "$init_signal_state/granted-codex-code-aos-forge"
+set +e
+TEST_STATE="$init_signal_state" AOS_HOME="$init_signal_home" \
+  TEST_SIGNAL_AFTER_INIT=1 \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/init-signal.out" 2>&1
+init_signal_rc=$?
+set -e
+test "$init_signal_rc" -eq 130
+test "$(sed -n '1p' "$init_signal_state/installed-default-aos-forge")" \
+  = "$product_forge_hash"
+test "$(sed -n '1p' "$init_signal_state/installed-codex-code-aos-mcp")" \
+  = "$managed_mcp_hash"
+test "$(readlink "$init_signal_home/extensions/oracles/codex/current")" \
+  = releases/0.2.6
+test ! -e "$init_signal_home/extensions/oracles/plugins/$ORACLE_VERSION"
+test ! -e "$init_signal_home/extensions/oracles/.install.lock"
+grep -Fxq "aos-oracles: retained AOS capsule updates: default:aos-forge" \
+  "$work/init-signal.out"
+grep -Fq "Oracle receipt and plugin rollback does not undo those AOS capsule updates." \
+  "$work/init-signal.out"
+
+# One default distro apply can write an earlier capsule and then return
+# nonzero. Name the capsule that reached the signed identity, not the one
+# the command rejected.
+partial_default_state="$work/partial-default-state"
+partial_default_home="$home/partial-default/.aos"
+mkdir -p "$partial_default_state" "$partial_default_home"
+: > "$partial_default_home/runtime-running"
+: > "$partial_default_state/group-codex"
+: > "$partial_default_state/agent-codex-code"
+plant_prior_managed_aos_mcp "$partial_default_home" codex codex-code
+plant_prior_ce_release "$partial_default_home"
+plant_current_ce_release "$partial_default_home"
+write_test_capsule "$partial_default_state" default aos-mcp \
+  "$product_mcp_hash" \
+  "$partial_default_home/releases/2026.9.1/capsules/aos-mcp.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$partial_default_state" default aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-01-03T00:00:00+00:00 2026-01-03T00:00:00+00:00
+write_test_capsule "$partial_default_state" default aos-hook-adapter-oracle \
+  "$product_hook_hash" \
+  "$partial_default_home/releases/2026.9.1/capsules/aos-hook-adapter-oracle.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$partial_default_state" default aos-forge \
+  "$prior_forge_hash" \
+  "aos://capsule/$prior_forge_hash" \
+  2026-01-03T00:00:00+00:00 2026-01-03T00:00:00+00:00
+write_test_capsule "$partial_default_state" codex-code aos-mcp \
+  "$managed_mcp_hash" \
+  "aos://capsule/$managed_mcp_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$partial_default_state" codex-code aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$partial_default_state" codex-code aos-forge \
+  "$prior_forge_hash" \
+  "aos://capsule/$prior_forge_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+: > "$partial_default_state/granted-codex-code-aos-mcp"
+: > "$partial_default_state/granted-codex-code-aos-skills"
+: > "$partial_default_state/granted-codex-code-aos-forge"
+if TEST_STATE="$partial_default_state" AOS_HOME="$partial_default_home" \
+  TEST_FAIL_DISTRO_CAPSULE=aos-forge TEST_FAIL_DISTRO_PRINCIPAL=default \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/partial-default.out" 2>&1
+then
+  echo "partial default refresh was reported successful" >&2
+  exit 1
+fi
+test "$(sed -n '1p' "$partial_default_state/installed-default-aos-skills")" \
+  = "$product_skills_hash"
+test "$(sed -n '1p' "$partial_default_state/installed-default-aos-forge")" \
+  = "$prior_forge_hash"
+test "$(sed -n '1p' "$partial_default_state/installed-codex-code-aos-mcp")" \
+  = "$managed_mcp_hash"
+test "$(readlink "$partial_default_home/extensions/oracles/codex/current")" \
+  = releases/0.2.6
+test ! -e "$partial_default_home/extensions/oracles/plugins/$ORACLE_VERSION"
+test ! -e "$partial_default_home/extensions/oracles/.install.lock"
+grep -Fxq "aos-oracles: retained AOS capsule updates: default:aos-skills" \
+  "$work/partial-default.out"
+grep -Fq "Oracle receipt and plugin rollback does not undo those AOS capsule updates." \
+  "$work/partial-default.out"
+
+# A zero exit that leaves the old hash is not a retained signed update.
+# Refresh and init both return success without writing, then the identity
+# check fails. The notice must not name those unchanged capsules.
+zero_default_state="$work/zero-default-state"
+zero_default_home="$home/zero-default/.aos"
+mkdir -p "$zero_default_state" "$zero_default_home"
+: > "$zero_default_home/runtime-running"
+: > "$zero_default_state/group-codex"
+: > "$zero_default_state/agent-codex-code"
+plant_prior_managed_aos_mcp "$zero_default_home" codex codex-code
+plant_prior_ce_release "$zero_default_home"
+plant_current_ce_release "$zero_default_home"
+write_test_capsule "$zero_default_state" default aos-mcp \
+  "$product_mcp_hash" \
+  "$zero_default_home/releases/2026.9.1/capsules/aos-mcp.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$zero_default_state" default aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-01-03T00:00:00+00:00 2026-01-03T00:00:00+00:00
+write_test_capsule "$zero_default_state" default aos-hook-adapter-oracle \
+  "$product_hook_hash" \
+  "$zero_default_home/releases/2026.9.1/capsules/aos-hook-adapter-oracle.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$zero_default_state" default aos-forge \
+  "$prior_forge_hash" \
+  "aos://capsule/$prior_forge_hash" \
+  2026-01-03T00:00:00+00:00 2026-01-03T00:00:00+00:00
+write_test_capsule "$zero_default_state" codex-code aos-mcp \
+  "$managed_mcp_hash" \
+  "aos://capsule/$managed_mcp_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$zero_default_state" codex-code aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$zero_default_state" codex-code aos-forge \
+  "$prior_forge_hash" \
+  "aos://capsule/$prior_forge_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+: > "$zero_default_state/granted-codex-code-aos-mcp"
+: > "$zero_default_state/granted-codex-code-aos-skills"
+: > "$zero_default_state/granted-codex-code-aos-forge"
+if TEST_STATE="$zero_default_state" AOS_HOME="$zero_default_home" \
+  TEST_DISTRO_ZERO_NO_WRITE='default:*' TEST_INIT_ZERO_NO_WRITE=1 \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/zero-default.out" 2>&1
+then
+  echo "zero-exit default refresh was reported successful" >&2
+  exit 1
+fi
+test "$(sed -n '1p' "$zero_default_state/installed-default-aos-skills")" \
+  = "$prior_skills_hash"
+test "$(sed -n '1p' "$zero_default_state/installed-default-aos-forge")" \
+  = "$prior_forge_hash"
+test "$(sed -n '1p' "$zero_default_state/installed-codex-code-aos-mcp")" \
+  = "$managed_mcp_hash"
+test "$(readlink "$zero_default_home/extensions/oracles/codex/current")" \
+  = releases/0.2.6
+test ! -e "$zero_default_home/extensions/oracles/plugins/$ORACLE_VERSION"
+test ! -e "$zero_default_home/extensions/oracles/.install.lock"
+grep -Fq "signed AOS distribution capsule 'aos-skills' does not resolve to the active release" \
+  "$work/zero-default.out"
+if grep -Fq "retained AOS capsule updates:" "$work/zero-default.out"; then
+  echo "zero-exit default refresh named an unchanged capsule" >&2
+  exit 1
+fi
+if grep -Fq "whole-product rollback" "$work/zero-default.out"; then
+  echo "zero-exit default refresh was described as whole-product rollback" >&2
+  exit 1
+fi
+
+# A host apply that returns zero without writing is the same false report.
+# The following identity check must drop the note before it dies.
+zero_host_state="$work/zero-host-state"
+zero_host_home="$home/zero-host/.aos"
+mkdir -p "$zero_host_state" "$zero_host_home"
+: > "$zero_host_home/runtime-running"
+: > "$zero_host_state/group-codex"
+: > "$zero_host_state/agent-codex-code"
+plant_prior_managed_aos_mcp "$zero_host_home" codex codex-code
+plant_prior_ce_release "$zero_host_home"
+plant_current_ce_release "$zero_host_home"
+write_test_capsule "$zero_host_state" default aos-mcp \
+  "$product_mcp_hash" \
+  "$zero_host_home/releases/2026.9.1/capsules/aos-mcp.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$zero_host_state" default aos-skills \
+  "$product_skills_hash" \
+  "$zero_host_home/releases/2026.9.1/capsules/aos-skills.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$zero_host_state" default aos-hook-adapter-oracle \
+  "$product_hook_hash" \
+  "$zero_host_home/releases/2026.9.1/capsules/aos-hook-adapter-oracle.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$zero_host_state" default aos-forge \
+  "$product_forge_hash" \
+  "$zero_host_home/releases/2026.9.1/capsules/aos-forge.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$zero_host_state" codex-code aos-mcp \
+  "$managed_mcp_hash" \
+  "aos://capsule/$managed_mcp_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$zero_host_state" codex-code aos-skills \
+  "$product_skills_hash" \
+  "aos://capsule/$product_skills_hash" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$zero_host_state" codex-code aos-forge \
+  "$product_forge_hash" \
+  "aos://capsule/$product_forge_hash" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+: > "$zero_host_state/granted-codex-code-aos-mcp"
+: > "$zero_host_state/granted-codex-code-aos-skills"
+: > "$zero_host_state/granted-codex-code-aos-forge"
+if TEST_STATE="$zero_host_state" AOS_HOME="$zero_host_home" \
+  TEST_DISTRO_ZERO_NO_WRITE=codex-code:aos-mcp \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/zero-host.out" 2>&1
+then
+  echo "zero-exit host apply was reported successful" >&2
+  exit 1
+fi
+test "$(sed -n '1p' "$zero_host_state/installed-codex-code-aos-mcp")" \
+  = "$managed_mcp_hash"
+test "$(sed -n '1p' "$zero_host_state/installed-default-aos-skills")" \
+  = "$product_skills_hash"
+test "$(readlink "$zero_host_home/extensions/oracles/codex/current")" \
+  = releases/0.2.6
+test ! -e "$zero_host_home/extensions/oracles/plugins/$ORACLE_VERSION"
+test ! -e "$zero_host_home/extensions/oracles/.install.lock"
+grep -Fq "updated AOS capsule 'aos-mcp' for codex-code does not match the signed operator distribution" \
+  "$work/zero-host.out"
+if grep -Fq "retained AOS capsule updates:" "$work/zero-host.out"; then
+  echo "zero-exit host apply named an unchanged capsule" >&2
+  exit 1
+fi
+if grep -Fq "whole-product rollback" "$work/zero-host.out"; then
+  echo "zero-exit host apply was described as whole-product rollback" >&2
+  exit 1
+fi
+
+# An interrupt after a host capsule apply still names that capsule. The shell
+# does not resume the installer after the foreground command, and the receipt
+# still rolls back.
+signal_retain_state="$work/signal-retain-state"
+signal_retain_home="$home/signal-retain/.aos"
+mkdir -p "$signal_retain_state" "$signal_retain_home"
+: > "$signal_retain_home/runtime-running"
+: > "$signal_retain_state/group-codex"
+: > "$signal_retain_state/agent-codex-code"
+plant_prior_managed_aos_mcp "$signal_retain_home" codex codex-code
+plant_prior_ce_release "$signal_retain_home"
+plant_current_ce_release "$signal_retain_home"
+write_test_capsule "$signal_retain_state" default aos-mcp \
+  "$product_mcp_hash" \
+  "$signal_retain_home/releases/2026.9.1/capsules/aos-mcp.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$signal_retain_state" default aos-skills \
+  "$product_skills_hash" \
+  "$signal_retain_home/releases/2026.9.1/capsules/aos-skills.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$signal_retain_state" default aos-hook-adapter-oracle \
+  "$product_hook_hash" \
+  "$signal_retain_home/releases/2026.9.1/capsules/aos-hook-adapter-oracle.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$signal_retain_state" default aos-forge \
+  "$product_forge_hash" \
+  "$signal_retain_home/releases/2026.9.1/capsules/aos-forge.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$signal_retain_state" codex-code aos-mcp \
+  "$managed_mcp_hash" \
+  "aos://capsule/$managed_mcp_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$signal_retain_state" codex-code aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$signal_retain_state" codex-code aos-forge \
+  "$prior_forge_hash" \
+  "aos://capsule/$prior_forge_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+: > "$signal_retain_state/granted-codex-code-aos-mcp"
+: > "$signal_retain_state/granted-codex-code-aos-skills"
+: > "$signal_retain_state/granted-codex-code-aos-forge"
+set +e
+TEST_STATE="$signal_retain_state" AOS_HOME="$signal_retain_home" \
+  TEST_SIGNAL_AFTER_DISTRO=codex-code:aos-mcp \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/signal-retain.out" 2>&1
+signal_retain_rc=$?
+set -e
+test "$signal_retain_rc" -eq 130
+test "$(sed -n '1p' "$signal_retain_state/installed-codex-code-aos-mcp")" \
+  = "$product_mcp_hash"
+test "$(sed -n '1p' "$signal_retain_state/installed-codex-code-aos-skills")" \
+  = "$prior_skills_hash"
+test "$(readlink "$signal_retain_home/extensions/oracles/codex/current")" \
+  = releases/0.2.6
+test ! -e "$signal_retain_home/extensions/oracles/plugins/$ORACLE_VERSION"
+test ! -e "$signal_retain_home/extensions/oracles/.install.lock"
+grep -Fxq "aos-oracles: retained AOS capsule updates: codex-code:aos-mcp" \
+  "$work/signal-retain.out"
+grep -Fq "Oracle receipt and plugin rollback does not undo those AOS capsule updates." \
+  "$work/signal-retain.out"
+
+# TERM after the plugin snapshot is activated still names every host capsule
+# that already applied, and the snapshot is removed with the receipt.
+plugin_signal_state="$work/plugin-signal-state"
+plugin_signal_home="$home/plugin-signal/.aos"
+mkdir -p "$plugin_signal_state" "$plugin_signal_home"
+: > "$plugin_signal_home/runtime-running"
+: > "$plugin_signal_state/group-codex"
+: > "$plugin_signal_state/agent-codex-code"
+plant_prior_managed_aos_mcp "$plugin_signal_home" codex codex-code
+plant_prior_ce_release "$plugin_signal_home"
+plant_current_ce_release "$plugin_signal_home"
+write_test_capsule "$plugin_signal_state" default aos-mcp \
+  "$product_mcp_hash" \
+  "$plugin_signal_home/releases/2026.9.1/capsules/aos-mcp.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$plugin_signal_state" default aos-skills \
+  "$product_skills_hash" \
+  "$plugin_signal_home/releases/2026.9.1/capsules/aos-skills.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$plugin_signal_state" default aos-hook-adapter-oracle \
+  "$product_hook_hash" \
+  "$plugin_signal_home/releases/2026.9.1/capsules/aos-hook-adapter-oracle.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$plugin_signal_state" default aos-forge \
+  "$product_forge_hash" \
+  "$plugin_signal_home/releases/2026.9.1/capsules/aos-forge.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$plugin_signal_state" codex-code aos-mcp \
+  "$managed_mcp_hash" \
+  "aos://capsule/$managed_mcp_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$plugin_signal_state" codex-code aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$plugin_signal_state" codex-code aos-forge \
+  "$prior_forge_hash" \
+  "aos://capsule/$prior_forge_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+: > "$plugin_signal_state/granted-codex-code-aos-mcp"
+: > "$plugin_signal_state/granted-codex-code-aos-skills"
+: > "$plugin_signal_state/granted-codex-code-aos-forge"
+set +e
+TEST_STATE="$plugin_signal_state" AOS_HOME="$plugin_signal_home" \
+  TEST_SIGNAL_AFTER_PLUGIN=codex \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/plugin-signal.out" 2>&1
+plugin_signal_rc=$?
+set -e
+test "$plugin_signal_rc" -eq 143
+test "$(sed -n '1p' "$plugin_signal_state/installed-codex-code-aos-mcp")" \
+  = "$product_mcp_hash"
+test "$(sed -n '1p' "$plugin_signal_state/installed-codex-code-aos-skills")" \
+  = "$product_skills_hash"
+test "$(sed -n '1p' "$plugin_signal_state/installed-codex-code-aos-forge")" \
+  = "$product_forge_hash"
+test "$(readlink "$plugin_signal_home/extensions/oracles/codex/current")" \
+  = releases/0.2.6
+test ! -e "$plugin_signal_home/extensions/oracles/plugins/$ORACLE_VERSION"
+test ! -e "$plugin_signal_home/extensions/oracles/.install.lock"
+grep -Fxq "aos-oracles: retained AOS capsule updates: codex-code:aos-mcp codex-code:aos-skills codex-code:aos-forge" \
+  "$work/plugin-signal.out"
+grep -Fq "Oracle receipt and plugin rollback does not undo those AOS capsule updates." \
+  "$work/plugin-signal.out"
+
+# Closed stderr must not abort cleanup before receipt rollback and unlock.
+closed_retain_state="$work/closed-retain-state"
+closed_retain_home="$home/closed-retain/.aos"
+mkdir -p "$closed_retain_state" "$closed_retain_home"
+: > "$closed_retain_home/runtime-running"
+: > "$closed_retain_state/group-codex"
+: > "$closed_retain_state/agent-codex-code"
+plant_prior_managed_aos_mcp "$closed_retain_home" codex codex-code
+plant_prior_ce_release "$closed_retain_home"
+plant_current_ce_release "$closed_retain_home"
+write_test_capsule "$closed_retain_state" default aos-mcp \
+  "$product_mcp_hash" \
+  "$closed_retain_home/releases/2026.9.1/capsules/aos-mcp.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$closed_retain_state" default aos-skills \
+  "$product_skills_hash" \
+  "$closed_retain_home/releases/2026.9.1/capsules/aos-skills.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$closed_retain_state" default aos-hook-adapter-oracle \
+  "$product_hook_hash" \
+  "$closed_retain_home/releases/2026.9.1/capsules/aos-hook-adapter-oracle.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$closed_retain_state" default aos-forge \
+  "$product_forge_hash" \
+  "$closed_retain_home/releases/2026.9.1/capsules/aos-forge.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$closed_retain_state" codex-code aos-mcp \
+  "$managed_mcp_hash" \
+  "aos://capsule/$managed_mcp_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$closed_retain_state" codex-code aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$closed_retain_state" codex-code aos-forge \
+  "$prior_forge_hash" \
+  "aos://capsule/$prior_forge_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+: > "$closed_retain_state/granted-codex-code-aos-mcp"
+: > "$closed_retain_state/granted-codex-code-aos-skills"
+: > "$closed_retain_state/granted-codex-code-aos-forge"
+set +e
+TEST_STATE="$closed_retain_state" AOS_HOME="$closed_retain_home" \
+  TEST_FAIL_DISTRO_CAPSULE=aos-skills \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/closed-retain.out" 2>&-
+closed_retain_rc=$?
+set -e
+test "$closed_retain_rc" -ne 0
+test "$(sed -n '1p' "$closed_retain_state/installed-codex-code-aos-mcp")" \
+  = "$product_mcp_hash"
+test "$(sed -n '1p' "$closed_retain_state/installed-codex-code-aos-skills")" \
+  = "$prior_skills_hash"
+test "$(readlink "$closed_retain_home/extensions/oracles/codex/current")" \
+  = releases/0.2.6
+test ! -e "$closed_retain_home/extensions/oracles/plugins/$ORACLE_VERSION"
+test ! -e "$closed_retain_home/extensions/oracles/.install.lock"
+
+# The same closed stderr after plugin activation must still remove the snapshot
+# and the lock. The applied host capsules stay.
+closed_plugin_state="$work/closed-plugin-state"
+closed_plugin_home="$home/closed-plugin/.aos"
+mkdir -p "$closed_plugin_state" "$closed_plugin_home"
+: > "$closed_plugin_home/runtime-running"
+: > "$closed_plugin_state/group-codex"
+: > "$closed_plugin_state/agent-codex-code"
+plant_prior_managed_aos_mcp "$closed_plugin_home" codex codex-code
+plant_prior_ce_release "$closed_plugin_home"
+plant_current_ce_release "$closed_plugin_home"
+write_test_capsule "$closed_plugin_state" default aos-mcp \
+  "$product_mcp_hash" \
+  "$closed_plugin_home/releases/2026.9.1/capsules/aos-mcp.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$closed_plugin_state" default aos-skills \
+  "$product_skills_hash" \
+  "$closed_plugin_home/releases/2026.9.1/capsules/aos-skills.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$closed_plugin_state" default aos-hook-adapter-oracle \
+  "$product_hook_hash" \
+  "$closed_plugin_home/releases/2026.9.1/capsules/aos-hook-adapter-oracle.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$closed_plugin_state" default aos-forge \
+  "$product_forge_hash" \
+  "$closed_plugin_home/releases/2026.9.1/capsules/aos-forge.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$closed_plugin_state" codex-code aos-mcp \
+  "$managed_mcp_hash" \
+  "aos://capsule/$managed_mcp_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$closed_plugin_state" codex-code aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+write_test_capsule "$closed_plugin_state" codex-code aos-forge \
+  "$prior_forge_hash" \
+  "aos://capsule/$prior_forge_hash" \
+  2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+: > "$closed_plugin_state/granted-codex-code-aos-mcp"
+: > "$closed_plugin_state/granted-codex-code-aos-skills"
+: > "$closed_plugin_state/granted-codex-code-aos-forge"
+set +e
+TEST_STATE="$closed_plugin_state" AOS_HOME="$closed_plugin_home" \
+  TEST_FAIL_PLUGIN=1 \
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/closed-plugin.out" 2>&-
+closed_plugin_rc=$?
+set -e
+test "$closed_plugin_rc" -ne 0
+test "$(sed -n '1p' "$closed_plugin_state/installed-codex-code-aos-mcp")" \
+  = "$product_mcp_hash"
+test "$(sed -n '1p' "$closed_plugin_state/installed-codex-code-aos-skills")" \
+  = "$product_skills_hash"
+test "$(sed -n '1p' "$closed_plugin_state/installed-codex-code-aos-forge")" \
+  = "$product_forge_hash"
+test "$(readlink "$closed_plugin_home/extensions/oracles/codex/current")" \
+  = releases/0.2.6
+test ! -e "$closed_plugin_home/extensions/oracles/plugins/$ORACLE_VERSION"
+test ! -e "$closed_plugin_home/extensions/oracles/.install.lock"
+
+# A host whose receipt already committed is not listed when a later host fails.
+# The default refresh stays listed: that receipt was not rolled back.
+committed_retain_state="$work/committed-retain-state"
+committed_retain_home="$home/committed-retain/.aos"
+mkdir -p "$committed_retain_state" "$committed_retain_home"
+: > "$committed_retain_home/runtime-running"
+: > "$committed_retain_state/group-claude"
+: > "$committed_retain_state/group-codex"
+: > "$committed_retain_state/agent-claude-code"
+: > "$committed_retain_state/agent-codex-code"
+plant_prior_managed_aos_mcp "$committed_retain_home" claude claude-code
+plant_prior_managed_aos_mcp "$committed_retain_home" codex codex-code
+plant_prior_ce_release "$committed_retain_home"
+plant_current_ce_release "$committed_retain_home"
+write_test_capsule "$committed_retain_state" default aos-mcp \
+  "$product_mcp_hash" \
+  "$committed_retain_home/releases/2026.9.1/capsules/aos-mcp.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$committed_retain_state" default aos-skills \
+  "$prior_skills_hash" \
+  "aos://capsule/$prior_skills_hash" \
+  2026-01-03T00:00:00+00:00 2026-01-03T00:00:00+00:00
+write_test_capsule "$committed_retain_state" default aos-hook-adapter-oracle \
+  "$product_hook_hash" \
+  "$committed_retain_home/releases/2026.9.1/capsules/aos-hook-adapter-oracle.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+write_test_capsule "$committed_retain_state" default aos-forge \
+  "$product_forge_hash" \
+  "$committed_retain_home/releases/2026.9.1/capsules/aos-forge.capsule" \
+  2026-09-01T00:00:00+00:00 2026-09-01T00:00:00+00:00
+for committed_principal in claude-code codex-code; do
+  write_test_capsule "$committed_retain_state" "$committed_principal" aos-mcp \
+    "$managed_mcp_hash" \
+    "aos://capsule/$managed_mcp_hash" \
+    2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+  write_test_capsule "$committed_retain_state" "$committed_principal" aos-skills \
+    "$prior_skills_hash" \
+    "aos://capsule/$prior_skills_hash" \
+    2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+  write_test_capsule "$committed_retain_state" "$committed_principal" aos-forge \
+    "$prior_forge_hash" \
+    "aos://capsule/$prior_forge_hash" \
+    2026-07-17T23:13:33+00:00 2026-07-17T23:13:33+00:00
+  : > "$committed_retain_state/granted-$committed_principal-aos-mcp"
+  : > "$committed_retain_state/granted-$committed_principal-aos-skills"
+  : > "$committed_retain_state/granted-$committed_principal-aos-forge"
+done
+if TEST_STATE="$committed_retain_state" AOS_HOME="$committed_retain_home" \
+  TEST_FAIL_DISTRO_CAPSULE=aos-skills TEST_FAIL_DISTRO_PRINCIPAL=codex-code \
+  "$repo_root/install.sh" --host claude --host codex --yes --no-install-aos \
+  >"$work/committed-retain.out" 2>&1
+then
+  echo "later host failure after a committed host was reported successful" >&2
+  exit 1
+fi
+test "$(readlink "$committed_retain_home/extensions/oracles/claude/current")" \
+  = "releases/$ORACLE_VERSION"
+test "$(readlink "$committed_retain_home/extensions/oracles/codex/current")" \
+  = releases/0.2.6
+test "$(sed -n '1p' "$committed_retain_state/installed-default-aos-skills")" \
+  = "$product_skills_hash"
+test "$(sed -n '1p' "$committed_retain_state/installed-claude-code-aos-skills")" \
+  = "$product_skills_hash"
+test "$(sed -n '1p' "$committed_retain_state/installed-codex-code-aos-mcp")" \
+  = "$product_mcp_hash"
+test "$(sed -n '1p' "$committed_retain_state/installed-codex-code-aos-skills")" \
+  = "$prior_skills_hash"
+grep -Fxq "aos-oracles: retained AOS capsule updates: default:aos-skills codex-code:aos-mcp" \
+  "$work/committed-retain.out"
+if grep -Fq "claude-code:" "$work/committed-retain.out"; then
+  echo "committed host capsules were described as rolled back" >&2
+  exit 1
+fi
 
 for managed_host in claude codex grok; do
   case "$managed_host" in
@@ -1955,9 +2784,15 @@ failed_plugin_state="$failed_plugin_home_state"
 failed_plugin_marketplace="$failed_plugin_home/fake-host-marketplace"
 if TEST_FAIL_PLUGIN=1 TEST_STATE="$failed_plugin_state" \
   TEST_PLUGIN_STATE="$failed_plugin_marketplace" AOS_HOME="$failed_plugin_home" \
-  "$repo_root/install.sh" --host codex --yes --no-install-aos
+  "$repo_root/install.sh" --host codex --yes --no-install-aos \
+  >"$work/failed-plugin-fresh.out" 2>&1
 then
   echo "oracle install unexpectedly succeeded after plugin failure" >&2
+  cat "$work/failed-plugin-fresh.out" >&2
+  exit 1
+fi
+if grep -Fq "retained AOS capsule updates:" "$work/failed-plugin-fresh.out"; then
+  echo "fresh-home wipe reported retained AOS capsule updates" >&2
   exit 1
 fi
 test -d "$failed_plugin_home/extensions/oracles"

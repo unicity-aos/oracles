@@ -5,10 +5,12 @@ import os
 import fcntl
 import importlib.util
 import shutil
+import signal
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -563,6 +565,248 @@ exit 92
                 capture_output=True, text=True, timeout=5,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+
+
+    def test_sigkill_does_not_leave_the_install_lock_in_an_inherited_child(self) -> None:
+        source = (ROOT / "install.sh").read_text().split("\nensure_b3sum\nhosts=", 1)[0]
+        installer = source + r'''
+receipt="$AOS_HOME_DIR/extensions/oracles/codex/Pack.lock"
+mkdir -p "$AOS_HOME_DIR/extensions/oracles/codex"
+printf 'committed-receipt\n' > "$receipt"
+acquire_install_lock
+python3 -c 'import os, time
+status = "open"
+try:
+    os.fstat(9)
+except OSError:
+    status = "closed"
+with open(os.environ["ORACLE_FD_STATUS"], "w") as handle:
+    handle.write(status)
+time.sleep(120)
+' &
+printf '%s\n' "$!" > "$ORACLE_CHILD_PID"
+i=0
+while [ ! -s "$ORACLE_FD_STATUS" ]; do
+  i=$((i + 1))
+  [ "$i" -lt 200 ] || exit 91
+  sleep 0.01
+done
+printf ready > "$ORACLE_LOCK_READY"
+while :; do sleep 30; done
+'''
+        contender = source + "\nacquire_install_lock\nexit 0\n"
+        shells = ["/bin/sh"]
+        if Path("/bin/dash").is_file():
+            shells.append("/bin/dash")
+        for shell in shells:
+            with self.subTest(shell=shell):
+                self._assert_sigkill_releases_inherited_install_lock(shell, installer, contender)
+
+    def test_sigkill_releases_the_lock_while_the_installer_is_unreaped(self) -> None:
+        source = (ROOT / "install.sh").read_text().split("\nensure_b3sum\nhosts=", 1)[0]
+        installer = source + r'''
+receipt="$AOS_HOME_DIR/extensions/oracles/codex/Pack.lock"
+mkdir -p "$AOS_HOME_DIR/extensions/oracles/codex"
+printf 'committed-receipt\n' > "$receipt"
+acquire_install_lock
+python3 -c 'import os, time
+status = "open"
+try:
+    os.fstat(9)
+except OSError:
+    status = "closed"
+with open(os.environ["ORACLE_FD_STATUS"], "w") as handle:
+    handle.write(status)
+time.sleep(120)
+' &
+printf '%s\n' "$!" > "$ORACLE_CHILD_PID"
+i=0
+while [ ! -s "$ORACLE_FD_STATUS" ]; do
+  i=$((i + 1))
+  [ "$i" -lt 200 ] || exit 91
+  sleep 0.01
+done
+printf ready > "$ORACLE_LOCK_READY"
+while :; do sleep 30; done
+'''
+        contender = source + "\nacquire_install_lock\nexit 0\n"
+        shells = ["/bin/sh"]
+        if Path("/bin/dash").is_file():
+            shells.append("/bin/dash")
+        for shell in shells:
+            with self.subTest(shell=shell):
+                self._assert_sigkill_releases_inherited_install_lock(
+                    shell, installer, contender, reap_before_retry=False)
+
+    def test_group_signal_keeps_the_install_lock_until_cleanup_ends(self) -> None:
+        source = (ROOT / "install.sh").read_text().split("\nensure_b3sum\nhosts=", 1)[0]
+        shells = ["/bin/sh"]
+        if Path("/bin/dash").is_file():
+            shells.append("/bin/dash")
+        for shell in shells:
+            for sig, code in ((signal.SIGHUP, 129), (signal.SIGTERM, 143)):
+                with self.subTest(shell=shell, signal=sig):
+                    self._assert_group_signal_keeps_lock(shell, source, sig, code)
+
+    def _assert_group_signal_keeps_lock(self, shell: str, source: str, sig: int, code: int) -> None:
+        with tempfile.TemporaryDirectory(prefix="oracle-lock-group-") as raw:
+            root = Path(raw).resolve()
+            home = root / "aos"
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            remover = fake_bin / "rm"
+            remover.write_text(f"#!{sys.executable}\n" + '''
+import fcntl, os, pathlib, subprocess, sys
+lock = pathlib.Path(os.environ["TEST_INSTALL_LOCK"])
+def assert_locked():
+    with lock.open("a") as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            with open(os.environ["TEST_LOCK_AUDIT"], "a") as log:
+                log.write("held " + " ".join(sys.argv[1:]) + chr(10))
+        else:
+            raise SystemExit("concurrent installer acquired during cleanup")
+assert_locked()
+subprocess.run([os.environ["TEST_REAL_RM"], *sys.argv[1:]], check=True)
+if str(lock) not in sys.argv[1:]:
+    assert_locked()
+''')
+            remover.chmod(0o700)
+            script = source + '''
+INSTALL_TRANSACTION_ACTIVE=1
+ensure_install_destinations claude
+acquire_install_lock
+mkdir -p "$AOS_HOME_DIR/runtime"
+printf owned > "$AOS_HOME_DIR/runtime/payload"
+printf ready > "$ORACLE_LOCK_READY"
+# Builtin loop, not sleep. dash can defer a trap until an external sleep
+# returns, which would hide whether the group signal kept the lock.
+while :; do :; done
+'''
+            ready = root / "ready"
+            audit = root / "audit"
+            held = subprocess.Popen(
+                [shell, "-c", script, "group", "--oracle-version", "2026.10.0-rc.9"],
+                env=dict(os.environ, AOS_HOME=str(home), ORACLE_LOCK_READY=str(ready),
+                         PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                         TEST_INSTALL_LOCK=str(home / "extensions/oracles/.install.lock"),
+                         TEST_LOCK_AUDIT=str(audit), TEST_REAL_RM=shutil.which("rm")),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.time() + 12
+                while time.time() < deadline and not ready.exists():
+                    if held.poll() is not None:
+                        stderr = held.stderr.read() if held.stderr is not None else ""
+                        self.fail(f"installer exited {held.returncode} before the lock was held: {stderr}")
+                    time.sleep(0.01)
+                if not ready.exists():
+                    self.fail("installer did not publish readiness after acquiring the lock")
+                os.killpg(held.pid, sig)
+                _stdout, stderr = held.communicate(timeout=10)
+            finally:
+                if held.poll() is None:
+                    try:
+                        os.killpg(held.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    held.wait(timeout=5)
+                if held.stdout is not None:
+                    held.stdout.close()
+                if held.stderr is not None:
+                    held.stderr.close()
+            self.assertEqual(held.returncode, code, stderr)
+            self.assertNotIn("concurrent installer acquired", stderr)
+            self.assertTrue(any("runtime" in line for line in audit.read_text().splitlines()), audit.read_text())
+            self.assertFalse((home / "runtime").exists())
+            self.assertFalse((home / "extensions/oracles/.install.lock").exists())
+
+    def _assert_sigkill_releases_inherited_install_lock(self, shell: str, installer: str, contender: str, reap_before_retry: bool = True) -> None:
+        with tempfile.TemporaryDirectory(prefix="oracle-lock-sigkill-") as raw:
+            root = Path(raw).resolve()
+            home = root / "aos"
+            ready = root / "ready"
+            child_pid_path = root / "child"
+            fd_status = root / "fd-status"
+            receipt = home / "extensions/oracles/codex/Pack.lock"
+            env = dict(os.environ, AOS_HOME=str(home), ORACLE_LOCK_READY=str(ready),
+                       ORACLE_CHILD_PID=str(child_pid_path), ORACLE_FD_STATUS=str(fd_status))
+            held = subprocess.Popen(
+                [shell, "-c", installer, "lock", "--oracle-version", "2026.10.0-rc.9"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.time() + 5
+                while time.time() < deadline and not ready.exists():
+                    if held.poll() is not None:
+                        stderr = held.stderr.read() if held.stderr is not None else ""
+                        self.fail(f"installer exited {held.returncode} before publishing the lock: {stderr}")
+                    time.sleep(0.01)
+                if not ready.exists():
+                    stderr = ""
+                    if held.poll() is not None and held.stderr is not None:
+                        stderr = held.stderr.read()
+                    self.fail(f"installer did not publish the lock: {stderr}")
+                self.assertEqual(ready.read_text(), "ready")
+                rejected = subprocess.run(
+                    [shell, "-c", contender, "contender", "--oracle-version", "2026.10.0-rc.9"],
+                    env=dict(os.environ, AOS_HOME=str(home)), capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                self.assertIn("another oracle installation is active", rejected.stderr)
+                self.assertIn(f"(pid {held.pid})", rejected.stderr)
+                self.assertEqual(receipt.read_text(), "committed-receipt\n")
+                os.kill(held.pid, signal.SIGKILL)
+                if reap_before_retry:
+                    held.wait(timeout=5)
+                else:
+                    # poll() and wait() reap. The holder must release while this
+                    # installer is still a zombie, which is what a parent that
+                    # has not waited leaves behind.
+                    deadline = time.time() + 2
+                    zombie = None
+                    while time.time() < deadline:
+                        zombie = os.waitid(os.P_PID, held.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                        if zombie is not None:
+                            break
+                        time.sleep(0.01)
+                    self.assertIsNotNone(zombie, "installer did not remain unreaped")
+                child = int(child_pid_path.read_text())
+                os.kill(child, 0)
+                self.assertEqual(fd_status.read_text(), "closed")
+                retry = None
+                deadline = time.time() + (2 if reap_before_retry else 1)
+                while time.time() < deadline:
+                    retry = subprocess.run(
+                        [shell, "-c", contender, "retry", "--oracle-version", "2026.10.0-rc.9"],
+                        env=dict(os.environ, AOS_HOME=str(home)), capture_output=True, text=True, timeout=10,
+                    )
+                    if retry.returncode == 0:
+                        break
+                    time.sleep(0.05)
+                assert retry is not None
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                self.assertEqual(receipt.read_text(), "committed-receipt\n")
+                self.assertFalse((home / "extensions/oracles/.install.lock").exists())
+                if not reap_before_retry:
+                    self.assertIsNotNone(
+                        os.waitid(os.P_PID, held.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT),
+                        "retry reaped the installer and hid the zombie hold")
+            finally:
+                if held.poll() is None:
+                    os.kill(held.pid, signal.SIGKILL)
+                    held.wait(timeout=5)
+                if held.stdout is not None:
+                    held.stdout.close()
+                if held.stderr is not None:
+                    held.stderr.close()
+                if child_pid_path.exists():
+                    try:
+                        os.kill(int(child_pid_path.read_text()), signal.SIGKILL)
+                    except OSError:
+                        pass
 
 
 if __name__ == "__main__":

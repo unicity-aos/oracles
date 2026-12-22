@@ -170,8 +170,10 @@ class BrandBoundaryTests(unittest.TestCase):
         for path in (
             ROOT / "plugins/common/bin/aos-up",
             ROOT / "plugins/common/bin/lib-aos-resolve.sh",
+            ROOT / "plugins/common/bin/lib-aos-generation.sh",
             ROOT / "plugins/unicity-aos/bin/aos-up",
             ROOT / "plugins/unicity-aos/bin/lib-aos-resolve.sh",
+            ROOT / "plugins/unicity-aos/bin/lib-aos-generation.sh",
         ):
             body = path.read_text()
             active_lines = [

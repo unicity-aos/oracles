@@ -102,19 +102,23 @@ jobs:
           shellcheck --severity=warning --exclude=SC1007,SC2034 \
             plugins/common/bin/aos-up plugins/common/bin/aos-doctor \
             plugins/common/bin/aos-install plugins/common/bin/lib-aos-resolve.sh \
+            plugins/common/bin/lib-aos-generation.sh \
             plugins/claude/bin/aos-up plugins/claude/bin/aos-doctor \
             plugins/claude/bin/aos-install plugins/claude/bin/lib-aos-resolve.sh \
+            plugins/claude/bin/lib-aos-generation.sh \
             plugins/claude/bin/aos-statusline plugins/claude/bin/aos-subagent-statusline \
             plugins/grok/bin/aos-up plugins/grok/bin/aos-doctor \
             plugins/grok/bin/aos-install plugins/grok/bin/aos-update-check \
-            plugins/grok/bin/lib-aos-resolve.sh \
+            plugins/grok/bin/lib-aos-resolve.sh plugins/grok/bin/lib-aos-generation.sh \
             plugins/unicity-aos/bin/aos-up plugins/unicity-aos/bin/aos-doctor \
             plugins/unicity-aos/bin/aos-install plugins/unicity-aos/bin/aos-update-check \
-            plugins/unicity-aos/bin/lib-aos-resolve.sh plugins/unicity-aos/install.sh
+            plugins/unicity-aos/bin/lib-aos-resolve.sh plugins/unicity-aos/bin/lib-aos-generation.sh \
+            plugins/unicity-aos/install.sh
 
       - name: Verify Claude and Grok MCP startup readiness
         run: |
           python3 scripts/test_host_mcp_startup.py
+          python3 scripts/test_stale_host_session.py
           python3 scripts/test_host_hook_lifecycle.py
           python3 scripts/test_native_hook_delivery.py
           python3 scripts/test_hook_adapter_binding.py
@@ -153,6 +157,8 @@ jobs:
           ' .agents/plugins/marketplace.json
           test -f plugins/unicity-aos/bin/lib-aos-resolve.sh
           test ! -L plugins/unicity-aos/bin/lib-aos-resolve.sh
+          test -f plugins/unicity-aos/bin/lib-aos-generation.sh
+          test ! -L plugins/unicity-aos/bin/lib-aos-generation.sh
           test -f plugins/unicity-aos/bin/aos-doctor
           test ! -L plugins/unicity-aos/bin/aos-doctor
           test -f plugins/unicity-aos/bin/aos-install
@@ -200,7 +206,7 @@ jobs:
           # or a symlink into ../../common, dangles in the installed cache and the
           # MCP stdio server dies on launch ("-32000 failed to reconnect").
           for h in claude grok; do
-            for f in aos-up aos-doctor aos-install aos-update-check lib-aos-resolve.sh; do
+            for f in aos-up aos-doctor aos-install aos-update-check lib-aos-resolve.sh lib-aos-generation.sh; do
               p="plugins/$h/bin/$f"
               test -f "$p"   || { echo "::error::$p is missing"; exit 1; }
               test ! -L "$p" || { echo "::error::$p is a symlink; must be a regular file"; exit 1; }

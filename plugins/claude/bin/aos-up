@@ -174,6 +174,9 @@ if [ ! -f "$RESOLVE" ]; then
 fi
 # shellcheck source=lib-aos-resolve.sh
 . "$RESOLVE"
+GENERATION="${RESOLVE%/*}/lib-aos-generation.sh"
+# shellcheck source=lib-aos-generation.sh
+. "$GENERATION"
 
 AOS_HOME_DIR="${AOS_HOME:-$HOME/.aos}"
 
@@ -413,6 +416,14 @@ emit_host_hook() {
   tmp=$(mktemp "${TMPDIR:-/tmp}/aos-$host-hook.XXXXXX") || return 1
   trap 'rm -f "$tmp"' EXIT HUP INT TERM
   cat > "$tmp" || true
+  # Stale packs return before session derivation. A payload with no session
+  # identity must not become a policy denial, and must not call aos.
+  if aos_oracle_snapshot_is_stale "$host"; then
+    session_id=$(host_session_id "$host" "$tmp" 2>/dev/null) || session_id=
+    aos_note_stale_host_session "$host" "$session_id"
+    aos_emit_stale_hook_reply "$event"
+    return 0
+  fi
   session_id=$(host_session_id "$host" "$tmp") || return 1
   if ! aos_resolve_apply 2>/dev/null; then
     [ "$format" != native ] && [ "${ASTRID_HOST_HOOK_FAIL_CLOSED:-0}" != "1" ] && return 0
@@ -476,6 +487,17 @@ emit_host_hook() {
   return 1
 }
 
+VERSION_FILE="$AOS_PLUGIN_ROOT/.aos-oracle-version"
+[ -f "$VERSION_FILE" ] && [ ! -L "$VERSION_FILE" ] \
+  || { log "plugin snapshot has no Oracle release identity"; exit 1; }
+ORACLE_VERSION=$(sed -n '1p' "$VERSION_FILE")
+printf '%s\n' "$ORACLE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$' \
+  || { log "plugin snapshot has an invalid Oracle release identity"; exit 1; }
+AOS_SNAPSHOT_STALE=0
+if aos_oracle_snapshot_is_stale "$AOS_HOST"; then
+  AOS_SNAPSHOT_STALE=1
+fi
+
 if [ "${1:-}" = hook ]; then
   shift
   emit_host_hook "$@"
@@ -485,7 +507,6 @@ fi
 PACK_RECEIPT="$AOS_HOME_DIR/extensions/oracles/$AOS_HOST/Pack.lock"
 INSTALL_LOCK="$AOS_HOME_DIR/extensions/oracles/.install.lock"
 INSTALLER="$AOS_PLUGIN_ROOT/bin/aos-install"
-VERSION_FILE="$AOS_PLUGIN_ROOT/.aos-oracle-version"
 BOOTSTRAP_LOG=""
 BOOTSTRAP_PID=""
 BOOTSTRAP_ATTEMPTED=0
@@ -495,11 +516,6 @@ case "$STARTUP_TIMEOUT_SECS" in
   ''|*[!0-9]*) log "AOS_MCP_STARTUP_TIMEOUT_SECS must be a positive integer"; exit 2 ;;
   0) log "AOS_MCP_STARTUP_TIMEOUT_SECS must be greater than zero"; exit 2 ;;
 esac
-[ -f "$VERSION_FILE" ] && [ ! -L "$VERSION_FILE" ] \
-  || { log "plugin snapshot has no Oracle release identity"; exit 1; }
-ORACLE_VERSION=$(sed -n '1p' "$VERSION_FILE")
-printf '%s\n' "$ORACLE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$' \
-  || { log "plugin snapshot has an invalid Oracle release identity"; exit 1; }
 
 host_ready() {
   if [ -n "$BOOTSTRAP_PID" ]; then
@@ -519,6 +535,10 @@ host_ready() {
 
 # An unreadable or stale Pack.lock never suppresses the transport probe. Only
 # capsule_ready's documented exact absence result may continue to bootstrap.
+# A strictly older Oracle pack is different: do not contact aos or install.
+if ! aos_refuse_stale_startup; then
+  exit 1
+fi
 if aos_resolve_apply 2>/dev/null; then
   if ! capsule_ready; then
     :

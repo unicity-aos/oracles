@@ -149,6 +149,43 @@ forget_retained_aos_updates() {
   RETAINED_AOS_UPDATES=$fra_kept
 }
 
+# Note every name in a newline list before a default aos command returns. A
+# caught signal does not resume the next line, so the note has to exist first.
+# A normal nonzero return then drops any name whose installed identity is not
+# the signed release, which is what a partial batch actually kept.
+note_listed_default_updates() {
+  nld_file=$1
+  while IFS= read -r nld_name; do
+    [ -n "$nld_name" ] || continue
+    note_retained_aos_update default "$nld_name"
+  done < "$nld_file"
+}
+
+settle_listed_default_updates() {
+  sld_file=$1
+  sld_status=$2
+  [ "$sld_status" -eq 0 ] && return 0
+  sld_release="$AOS_HOME_DIR/releases/$ACTIVE_AOS_VERSION"
+  while IFS= read -r sld_name; do
+    [ -n "$sld_name" ] || continue
+    sld_artifact="$sld_release/capsules/$sld_name.capsule"
+    sld_kept=0
+    if [ -f "$sld_artifact" ] && [ ! -L "$sld_artifact" ]; then
+      sld_hash=$(release_capsule_wasm_blake3 "$sld_artifact" "$sld_name") \
+        || sld_hash=""
+      if [ -n "$sld_hash" ] && load_capsule_record default "$sld_name"; then
+        if [ -n "$CAPSULE_SOURCE" ] && [ "$CAPSULE_HASH" = "$sld_hash" ]; then
+          sld_kept=1
+        fi
+      fi
+    fi
+    if [ "$sld_kept" -eq 0 ]; then
+      forget_retained_aos_updates default "$sld_name"
+    fi
+  done < "$sld_file"
+  return 1
+}
+
 # Plugin registration can commit before the receipt pointers are published.
 mark_receipt_committed() {
   mark_host_committed "$1"
@@ -2253,11 +2290,11 @@ resolve_aos_capsules() {
       set -- "$@" --capsule "$rac_name"
     done < "$rac_refresh"
     say "Refreshing prior AOS dependencies from the signed product distribution..."
-    "$@" </dev/null || die "could not refresh the signed Unicity AOS operator distribution"
-    while IFS= read -r rac_name; do
-      [ -n "$rac_name" ] || continue
-      note_retained_aos_update default "$rac_name"
-    done < "$rac_refresh"
+    note_listed_default_updates "$rac_refresh"
+    rac_refresh_status=0
+    "$@" </dev/null || rac_refresh_status=$?
+    settle_listed_default_updates "$rac_refresh" "$rac_refresh_status" \
+      || die "could not refresh the signed Unicity AOS operator distribution"
   fi
 
   # The default principal is the authenticated source for host grants. If its
@@ -2286,12 +2323,11 @@ resolve_aos_capsules() {
 
   if [ "$rac_apply" -eq 1 ]; then
     say "Reconciling the signed Unicity AOS operator distribution..."
-    aos --principal default init --yes </dev/null \
+    note_listed_default_updates "$rac_init"
+    rac_init_status=0
+    aos --principal default init --yes </dev/null || rac_init_status=$?
+    settle_listed_default_updates "$rac_init" "$rac_init_status" \
       || die "could not reconcile the signed Unicity AOS operator distribution"
-    while IFS= read -r rac_name; do
-      [ -n "$rac_name" ] || continue
-      note_retained_aos_update default "$rac_name"
-    done < "$rac_init"
   fi
 
   # Snapshot every selected default identity and reject a same-name foreign

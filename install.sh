@@ -32,7 +32,7 @@ ASSET_SOURCE="release"
 B3SUM=""
 INSTALL_LOCK=""
 LOCK_HELD=0
-LOCK_BACKEND=""
+LOCK_HOLDER_PID=""
 PLUGIN_STAGE=""
 RECEIPT_STAGE=""
 PREVIOUS_BINDINGS=""
@@ -80,11 +80,12 @@ release_install_lock() {
   then
     rm -f "$INSTALL_LOCK"
   fi
-  if [ -n "$LOCK_BACKEND" ]; then
-    exec 9>&-
+  if [ -n "$LOCK_HOLDER_PID" ]; then
+    kill "$LOCK_HOLDER_PID" 2>/dev/null || :
+    wait "$LOCK_HOLDER_PID" 2>/dev/null || :
+    LOCK_HOLDER_PID=""
   fi
   LOCK_HELD=0
-  LOCK_BACKEND=""
 }
 
 mark_transaction_failure() {
@@ -500,29 +501,137 @@ acquire_install_lock() {
   [ ! -e "$INSTALL_LOCK" ] || [ -f "$INSTALL_LOCK" ] \
     || die "oracle install lock is not a regular file"
 
-  exec 9>>"$INSTALL_LOCK"
+  # The flock must not live in this shell. `aos start` daemonizes out of the
+  # process group, and SIGKILL cannot run the EXIT trap, so an inherited
+  # descriptor keeps the lock until `aos stop`. The holder opens its own
+  # close-on-exec descriptor and exits when this process dies.
   if have flock; then
     lock_command=flock
-    lock_acquired=0
-    flock -n 9 || lock_acquired=$?
   else
     lock_command=lockf
-    lock_acquired=0
-    lockf -s -t 0 9 || lock_acquired=$?
   fi
-  if [ "$lock_acquired" -ne 0 ]; then
-    owner=""
-    IFS= read -r owner < "$INSTALL_LOCK" || owner=""
-    exec 9>&-
-    case "$owner" in
-      ''|*[!0-9]*) die "another oracle installation is active for $AOS_HOME_DIR" ;;
-      *) die "another oracle installation is active for $AOS_HOME_DIR (pid $owner)" ;;
-    esac
-  fi
-  : > "$INSTALL_LOCK"
-  printf '%s\n' "$$" > "$INSTALL_LOCK"
-  LOCK_BACKEND=$lock_command
+  lock_ready=$(mktemp "${TMPDIR:-/tmp}/oracle-install-lock.XXXXXX") \
+    || die "could not stage oracle install lock"
+  python3 - "$INSTALL_LOCK" "$$" "$lock_command" "$lock_ready" <<'PY' &
+import errno, fcntl, os, select, sys, time
+path, parent_text, backend, ready_path = sys.argv[1:5]
+parent = int(parent_text)
 
+def publish():
+    temporary = ready_path + ".part"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    os.write(descriptor, b"ready\n")
+    os.close(descriptor)
+    os.rename(temporary, ready_path)
+
+def parent_gone():
+    try:
+        os.kill(parent, 0)
+    except OSError:
+        return True
+    return False
+
+flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC
+if hasattr(os, "O_NOFOLLOW"):
+    flags |= os.O_NOFOLLOW
+try:
+    lock_fd = os.open(path, flags, 0o600)
+except OSError:
+    raise SystemExit(2)
+os.set_inheritable(lock_fd, False)
+try:
+    if backend == "flock":
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    elif backend == "lockf":
+        fcntl.lockf(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        raise SystemExit(2)
+except OSError as error:
+    os.close(lock_fd)
+    busy = isinstance(error, BlockingIOError) or error.errno in (
+        errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES)
+    raise SystemExit(1 if busy else 2)
+try:
+    os.ftruncate(lock_fd, 0)
+    payload = (parent_text + "\n").encode()
+    if os.write(lock_fd, payload) != len(payload):
+        raise SystemExit(2)
+except OSError:
+    os.close(lock_fd)
+    raise SystemExit(2)
+
+def watch():
+    if parent_gone():
+        raise SystemExit(0)
+    if sys.platform == "darwin":
+        queue = select.kqueue()
+        event = select.kevent(parent, filter=select.KQ_FILTER_PROC,
+            flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT)
+        try:
+            queue.control([event], 0)
+        except OSError:
+            raise SystemExit(0)
+        publish()
+        queue.control(None, 1)
+        return
+    if sys.platform.startswith("linux"):
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        pidfd = libc.syscall(434, parent, 0)
+        if pidfd >= 0:
+            os.set_inheritable(pidfd, False)
+            publish()
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            while not parent_gone():
+                poller.poll(1000)
+            return
+        if ctypes.get_errno() == errno.ESRCH:
+            raise SystemExit(0)
+    publish()
+    while not parent_gone():
+        time.sleep(0.05)
+
+try:
+    watch()
+except SystemExit:
+    raise
+except Exception as error:
+    sys.stderr.write(f"aos-oracles: install lock holder failed: {error}\n")
+    raise SystemExit(2)
+PY
+  LOCK_HOLDER_PID=$!
+  lock_ready_seen=0
+  lock_ready_wait=0
+  while [ "$lock_ready_wait" -lt 500 ]; do
+    if [ -s "$lock_ready" ]; then
+      lock_ready_seen=1
+      break
+    fi
+    if ! kill -0 "$LOCK_HOLDER_PID" 2>/dev/null; then
+      break
+    fi
+    lock_ready_wait=$((lock_ready_wait + 1))
+    sleep 0.01
+  done
+  rm -f "$lock_ready" "$lock_ready.part"
+  if [ "$lock_ready_seen" -ne 1 ]; then
+    owner=""
+    holder_status=0
+    if kill -0 "$LOCK_HOLDER_PID" 2>/dev/null; then
+      kill "$LOCK_HOLDER_PID" 2>/dev/null || :
+    fi
+    wait "$LOCK_HOLDER_PID" 2>/dev/null || holder_status=$?
+    LOCK_HOLDER_PID=""
+    if [ "$holder_status" -eq 1 ]; then
+      IFS= read -r owner < "$INSTALL_LOCK" || owner=""
+      case "$owner" in
+        ''|*[!0-9]*) die "another oracle installation is active for $AOS_HOME_DIR" ;;
+        *) die "another oracle installation is active for $AOS_HOME_DIR (pid $owner)" ;;
+      esac
+    fi
+    die "could not acquire oracle install lock"
+  fi
   LOCK_HELD=1
   if ! chmod 600 "$INSTALL_LOCK"; then
     release_install_lock

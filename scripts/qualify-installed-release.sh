@@ -67,7 +67,8 @@ PY
 install_candidate >"$evidence/repair.log" 2>&1
 cmp "$receipt" "$evidence/candidate-receipt.toml"
 
-# Exercise the packaged launcher and the real host-hook adapter after restart.
+# Exercise hook-owned restart with retained state through the real adapter.
+"$AOS_BIN_DIR/aos" --principal default stop >"$evidence/stop-before-hook.log" 2>&1
 plugin="$AOS_HOME/extensions/oracles/plugins/$version/plugins/claude"
 export CLAUDE_PLUGIN_ROOT="$plugin"
 export AOS_PLUGIN_ROOT="$plugin"
@@ -85,4 +86,9 @@ assert reply['event'] == 'user_prompt_submit', reply
 assert isinstance(reply['decision'], dict), reply
 assert type(reply['decision']['skip']) is bool, reply
 PY
+"$AOS_BIN_DIR/aos" status --json >"$evidence/status-after-hook.json"
+python3 - "$evidence/status-after-hook.json" <<'PYTHON'
+import json, pathlib, sys
+assert json.loads(pathlib.Path(sys.argv[1]).read_text())['state'] == 'running'
+PYTHON
 printf '%s\n' 'PASS: published AOS install, prior Oracle install, candidate upgrade, process cold restart, repair and real hook delivery' >"$evidence/result.txt"

@@ -93,6 +93,18 @@ jobs:
       - name: Verify exact rehearsal inventory
         run: scripts/oracle-release-assets.sh inventory artifacts expected-assets.txt
 
+      - name: Qualify installed candidate with the published AOS runtime
+        timeout-minutes: 30
+        run: scripts/qualify-installed-release.sh artifacts qualification-evidence
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: oracle-installed-qualification-${{ inputs.source_commit }}
+          path: qualification-evidence/*
+          if-no-files-found: error
+          retention-days: 7
+
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: oracle-${{ env.ORACLE_REHEARSAL_VERSION }}-rehearsal-${{ inputs.source_commit }}

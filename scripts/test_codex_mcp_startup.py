@@ -12,6 +12,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
+ORACLE_VERSION = (ROOT / "release/oracle-version").read_text().strip()
 PLUGIN = ROOT / "plugins/unicity-aos"
 SERVER = json.loads((PLUGIN / ".mcp.json").read_text())["mcpServers"]["aos"]
 PYTHON_DIR = str(Path(shutil.which("python3") or "/usr/bin/python3").resolve().parent)
@@ -186,21 +187,21 @@ def plant_fake_runtime(home: Path, installer: Path) -> None:
         "#!/bin/sh\n"
         "set -eu\n"
         'printf "%s\\n" "$*" >> "$TEST_INSTALL_LOG"\n'
-        '[ "$*" = "--host codex --skip-host-plugin --no-install-aos --yes --oracle-version 2026.10.2" ] '
+        f'[ "$*" = "--host codex --skip-host-plugin --no-install-aos --yes --oracle-version {ORACLE_VERSION}" ] '
         '|| { printf "%s\\n" "unexpected installer arguments: $*" >&2; exit 91; }\n'
         'release="$AOS_HOME/releases/2026.9.1"\n'
         'receipt_root="$AOS_HOME/extensions/oracles/codex"\n'
-        'receipt="$receipt_root/releases/2026.10.2"\n'
+        f'receipt="$receipt_root/releases/{ORACLE_VERSION}"\n'
         'mkdir -p "$AOS_HOME/bin" "$AOS_HOME/runtime/bin" "$release/runtime/bin" "$receipt"\n'
         'rm -f "$AOS_HOME/runtime/preflight-started"\n'
-        'printf "%s\\n" \'version = "2026.10.2"\' > "$receipt/Pack.lock"\n'
+        f'printf "%s\\n" \'version = "{ORACLE_VERSION}"\' > "$receipt/Pack.lock"\n'
         'cat > "$receipt/Receipt.toml" <<\'RECEIPT\'\n'
         'schema-version = 1\n'
-        'oracle-version = "2026.10.2"\n'
+        f'oracle-version = "{ORACLE_VERSION}"\n'
         'host = "codex"\n'
         'principal = "codex-code"\n'
         'source = "release"\n'
-        'plugin-snapshot = "../../../plugins/2026.10.2"\n'
+        f'plugin-snapshot = "../../../plugins/{ORACLE_VERSION}"\n'
         'plugin-blake3 = "0000000000000000000000000000000000000000000000000000000000000000"\n'
         'RECEIPT\n'
         'cat > "$receipt/runtime-compatibility.toml" <<\'COMPAT\'\n'
@@ -272,7 +273,7 @@ def plant_fake_runtime(home: Path, installer: Path) -> None:
         'manifest["release_files"]["bin/aos"] = {"blake3": product_blake3, "sha256": product_sha256, "mode": 0o755}\n'
         "pathlib.Path(path).write_text(json.dumps(manifest, indent=2) + \"\\n\")\n"
         "PY\n"
-        'ln -s "releases/2026.10.2" "$receipt_root/current"\n'
+        f'ln -s "releases/{ORACLE_VERSION}" "$receipt_root/current"\n'
         'ln -s "current/Pack.lock" "$receipt_root/Pack.lock"\n',
     )
 
@@ -620,7 +621,7 @@ def main() -> None:
         assert first.stderr == "", first.stderr
         assert first.stdout.strip() in {"mcp-ready", ""}, first.stdout
         assert install_log.read_text().splitlines() == [
-            "--host codex --skip-host-plugin --no-install-aos --yes --oracle-version 2026.10.2"
+            f"--host codex --skip-host-plugin --no-install-aos --yes --oracle-version {ORACLE_VERSION}"
         ]
         attach = [line for line in astrid_log.read_text().splitlines() if "mcp attach" in line]
         assert attach == [
@@ -639,7 +640,7 @@ def main() -> None:
         second = launch(environment, host_workspace)
         assert second.returncode == 0, (second.returncode, second.stdout, second.stderr)
         assert install_log.read_text().splitlines() == [
-            "--host codex --skip-host-plugin --no-install-aos --yes --oracle-version 2026.10.2"
+            f"--host codex --skip-host-plugin --no-install-aos --yes --oracle-version {ORACLE_VERSION}"
         ], "ready startup unexpectedly re-entered provisioning"
 
         # Public installers support hosts without b3sum. Both resolver and
@@ -697,7 +698,7 @@ def main() -> None:
             default_home.stderr,
         )
         assert install_log.read_text().splitlines() == [
-            "--host codex --skip-host-plugin --no-install-aos --yes --oracle-version 2026.10.2"
+            f"--host codex --skip-host-plugin --no-install-aos --yes --oracle-version {ORACLE_VERSION}"
         ], "default-home relaunch unexpectedly re-entered provisioning"
 
         # The equals form is dispatch, not a raw-AOS escape hatch. It must use
@@ -1196,7 +1197,7 @@ def main() -> None:
 
         receipt = home / "extensions/oracles/codex/current/Receipt.toml"
         receipt_text = receipt.read_text()
-        receipt.write_text(receipt_text.replace('oracle-version = "2026.10.2"', 'oracle-version = "0.2.6"'))
+        receipt.write_text(receipt_text.replace(f'oracle-version = "{ORACLE_VERSION}"', 'oracle-version = "0.2.6"'))
         rejected = resolve_active(environment)
         assert rejected.returncode != 0, (rejected.stdout, rejected.stderr)
         assert "receipt identity does not match this plugin" in rejected.stderr

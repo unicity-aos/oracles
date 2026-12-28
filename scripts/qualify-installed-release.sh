@@ -19,7 +19,10 @@ cd "$work/workspace"
 cleanup() {
   local status=$?
   if [[ -x "$AOS_BIN_DIR/aos" ]]; then
-    "$AOS_BIN_DIR/aos" --principal default stop >"$evidence/final-stop.log" 2>&1 || status=1
+    if ! "$AOS_BIN_DIR/aos" --principal default stop >"$evidence/final-stop.log" 2>&1; then
+      printf 'Owned runtime stop failed; retained qualification home %s\n' "$work" >&2
+      exit 1
+    fi
   fi
   rm -rf "$work"
   exit "$status"
@@ -38,6 +41,7 @@ done
 curl --proto '=https' --tlsv1.2 -fsSL https://aos.unicity.ai/base-install.sh -o "$work/base-install.sh"
 sh "$work/base-install.sh" --yes --channel stable >"$evidence/install-aos.log" 2>&1
 find "$AOS_HOME" -path '*/channel.toml' -type f -exec cp '{}' "$evidence/accepted-aos-channel.toml" \;
+test -s "$evidence/accepted-aos-channel.toml"
 sha256sum "$repo_root/install.sh" "$assets"/* >"$evidence/source-and-assets.sha256"
 "$AOS_BIN_DIR/aos" --version >"$evidence/aos-version.txt"
 sh "$repo_root/install.sh" --host claude --skip-host-plugin --yes --no-install-aos \

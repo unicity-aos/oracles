@@ -16,15 +16,12 @@ export AOS_BIN_DIR="$AOS_HOME/bin"
 export PATH="$AOS_BIN_DIR:$PATH"
 mkdir -p "$HOME" "$work/workspace" "$work/local-assets"
 cd "$work/workspace"
+checker="$repo_root/scripts/check_installed_qualification.py"
 journey_passed=0
 require_state() {
   local expected=$1 output=$2
   "$AOS_BIN_DIR/aos" status --json >"$output" || return 1
-  python3 - "$output" "$expected" <<'PYTHON'
-import json, pathlib, sys
-record = json.loads(pathlib.Path(sys.argv[1]).read_text())
-assert record['state'] == sys.argv[2], record
-PYTHON
+  python3 "$checker" state "$output" "$expected"
 }
 cleanup() {
   local status=$?
@@ -35,13 +32,16 @@ cleanup() {
       exit 1
     fi
   fi
+  if ! rm -rf "$work"; then
+    printf 'FAIL: qualification workspace cleanup failed; original exit %s\n' "$status" >"$evidence/result.txt"
+    exit 1
+  fi
   if [[ $status -eq 0 && $journey_passed -eq 1 ]]; then
-    printf '%s\n' 'PASS: install, upgrade, observed cold restart, repair, hook-owned restart and teardown' >"$evidence/result.txt"
+    printf '%s\n' 'PASS: install, upgrade, observed process restart, repair, hook-owned restart and teardown' >"$evidence/result.txt"
   else
     printf 'FAIL: qualification exited %s before completion\n' "$status" >"$evidence/result.txt"
     [[ $status -ne 0 ]] || status=1
   fi
-  rm -rf "$work"
   exit "$status"
 }
 trap cleanup EXIT
@@ -64,13 +64,7 @@ sha256sum "$repo_root/install.sh" "$assets"/* >"$evidence/source-and-assets.sha2
 sh "$repo_root/install.sh" --host claude --skip-host-plugin --yes --no-install-aos \
   --oracle-version 2026.10.2 >"$evidence/install-prior.log" 2>&1
 cp "$AOS_HOME/extensions/oracles/claude/current/Receipt.toml" "$evidence/prior-receipt.toml"
-python3 - "$evidence/prior-receipt.toml" <<'PYTHON'
-import pathlib, sys, tomllib
-record = tomllib.loads(pathlib.Path(sys.argv[1]).read_text())
-assert record['oracle-version'] == '2026.10.2', record
-assert record['host'] == 'claude' and record['principal'] == 'claude-code', record
-assert record['source'] == 'release', record
-PYTHON
+python3 "$checker" receipt "$evidence/prior-receipt.toml" 2026.10.2
 
 install_candidate() {
   sh "$repo_root/install.sh" --host claude --skip-host-plugin --yes --no-install-aos \
@@ -78,24 +72,13 @@ install_candidate() {
 }
 install_candidate >"$evidence/upgrade.log" 2>&1
 receipt="$AOS_HOME/extensions/oracles/claude/current/Receipt.toml"
-python3 - "$receipt" "$version" <<'PY'
-import pathlib, sys, tomllib
-record = tomllib.loads(pathlib.Path(sys.argv[1]).read_text())
-assert record['oracle-version'] == sys.argv[2], record
-assert record['principal'] == 'claude-code' and record['host'] == 'claude', record
-assert record['source'] == 'local', record
-assert record['plugin-snapshot'] == '../../../plugins/' + sys.argv[2], record
-assert len(record['plugin-blake3']) == 64, record
-PY
+python3 "$checker" receipt "$receipt" "$version"
 cp "$receipt" "$evidence/candidate-receipt.toml"
 "$AOS_BIN_DIR/aos" --principal default stop >"$evidence/stop-before-restart.log" 2>&1
 require_state stopped "$evidence/status-before-restart.json"
 "$AOS_BIN_DIR/aos" --principal default start >"$evidence/cold-start.log" 2>&1
 "$AOS_BIN_DIR/aos" status --json >"$evidence/status-after-restart.json"
-python3 - "$evidence/status-after-restart.json" <<'PY'
-import json, pathlib, sys
-assert json.loads(pathlib.Path(sys.argv[1]).read_text())['state'] == 'running'
-PY
+python3 "$checker" state "$evidence/status-after-restart.json" running
 install_candidate >"$evidence/repair.log" 2>&1
 cmp "$receipt" "$evidence/candidate-receipt.toml"
 
@@ -113,17 +96,7 @@ test "$(cat "$plugin/.aos-oracle-version")" = "$version"
 printf '{"session_id":"release-qualification","prompt":"release smoke"}\n' \
   | "$plugin/bin/aos-up" hook user_prompt_submit --ensure-runtime \
   >"$evidence/hook-reply.json" 2>"$evidence/hook-stderr.log"
-python3 - "$evidence/hook-reply.json" <<'PY'
-import json, pathlib, sys
-reply = json.loads(pathlib.Path(sys.argv[1]).read_text())
-assert reply['schema_version'] == 1, reply
-assert reply['event'] == 'user_prompt_submit', reply
-assert isinstance(reply['decision'], dict), reply
-assert reply['decision']['skip'] is False, reply
-PY
+python3 "$checker" hook "$evidence/hook-reply.json" allow
 "$AOS_BIN_DIR/aos" status --json >"$evidence/status-after-hook.json"
-python3 - "$evidence/status-after-hook.json" <<'PYTHON'
-import json, pathlib, sys
-assert json.loads(pathlib.Path(sys.argv[1]).read_text())['state'] == 'running'
-PYTHON
+python3 "$checker" state "$evidence/status-after-hook.json" running
 journey_passed=1

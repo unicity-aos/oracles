@@ -68,6 +68,7 @@ jobs:
           python3 scripts/test_pack_contract.py
           python3 scripts/test_brand_boundary.py
           python3 scripts/test_release_contract.py
+          python3 scripts/test_installed_qualification.py
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:

@@ -37,9 +37,12 @@ for host in claude codex grok; do
 done
 curl --proto '=https' --tlsv1.2 -fsSL https://aos.unicity.ai/base-install.sh -o "$work/base-install.sh"
 sh "$work/base-install.sh" --yes --channel stable >"$evidence/install-aos.log" 2>&1
+find "$AOS_HOME" -path '*/channel.toml' -type f -exec cp '{}' "$evidence/accepted-aos-channel.toml" \;
+sha256sum "$repo_root/install.sh" "$assets"/* >"$evidence/source-and-assets.sha256"
 "$AOS_BIN_DIR/aos" --version >"$evidence/aos-version.txt"
 sh "$repo_root/install.sh" --host claude --skip-host-plugin --yes --no-install-aos \
   --oracle-version 2026.10.2 >"$evidence/install-prior.log" 2>&1
+cp "$AOS_HOME/extensions/oracles/claude/current/Receipt.toml" "$evidence/prior-receipt.toml"
 
 install_candidate() {
   sh "$repo_root/install.sh" --host claude --skip-host-plugin --yes --no-install-aos \

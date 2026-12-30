@@ -16,7 +16,8 @@ permissions:
 
 jobs:
   compatible:
-    runs-on: ubuntu-26.04
+    # Match the existing signed rehearsal; setup still validates required distro support.
+    runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
       contents: read

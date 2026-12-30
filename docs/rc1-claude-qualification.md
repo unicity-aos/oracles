@@ -3,7 +3,7 @@
 The dedicated workflow tests the fixed Astrid `v2027.1.0-rc.1` GNU x86_64
 archive with the real Oracle candidate and published stable AOS. It does not
 change either product's production runtime pin or signed release inventory.
-The native Ubuntu 26.04 job installs distro Bubblewrap, its supported AppArmor
+The native Ubuntu job, matching the existing signed rehearsal, installs distro Bubblewrap, its supported AppArmor
 user-namespace profile, and FUSE prerequisites. Descriptor-bind support is
 required, and the normal AOS installer still runs its real host sandbox probes.
 No global user-namespace restriction is disabled and no setuid helper is added.

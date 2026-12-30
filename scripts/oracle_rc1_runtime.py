@@ -200,6 +200,30 @@ def redact_diagnostic(text: str, token: str) -> str:
                   r'\1\2[credential redacted]', text)
 
 
+def collect_daemon_logs(aos_home: Path, evidence: Path, token: str) -> None:
+    """Read only bounded, owned telemetry files, never state or key material."""
+    directory = aos_home / "runtime/log"
+    for ancestor in [aos_home, aos_home / "runtime", directory]:
+        require(not ancestor.is_symlink(), "diagnostic log directory is a symlink")
+        require(ancestor.is_dir() and ancestor.stat().st_uid == os.getuid(),
+                "diagnostic log directory is not owned")
+    # The RC telemetry appender uses astrid.<rotation>.log (or astrid.log).
+    paths = sorted(path for path in directory.iterdir()
+                   if re.fullmatch(r"astrid(?:[.][0-9-]+)?[.]log", path.name))[-3:]
+    for index, path in enumerate(paths):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(),
+                    "diagnostic telemetry is not an owned regular file")
+            os.lseek(fd, max(0, info.st_size - 256 * 1024), os.SEEK_SET)
+            text = os.read(fd, 256 * 1024).decode(errors="replace")
+            (evidence / f"rc1-hook-failure-telemetry-{index}.log").write_text(
+                redact_diagnostic(text, token))
+        finally:
+            os.close(fd)
+
+
 def diagnose_hook(root: Path, aos_home: Path, workspace: Path, evidence: Path) -> None:
     """Repeat the same real authenticated AOS call only after the adapter failed.
 
@@ -240,6 +264,21 @@ def diagnose_hook(root: Path, aos_home: Path, workspace: Path, evidence: Path) -
         report.update(exit=response.returncode,
                       stderr=redact_diagnostic(response.stderr, token),
                       stdout_bytes=len(response.stdout.encode()), runtime_binding=identity)
+        # Real authenticated registry request, after the failed gate only.
+        # Verbose list prints names/source identities/counts, not env values.
+        try:
+            metadata = subprocess.run([str(aos), "--principal", "claude-code", "capsule",
+                                       "list", "--verbose"], text=True, capture_output=True,
+                                      timeout=30)
+            report["claude_registry"] = {"exit": metadata.returncode,
+                "stdout": redact_diagnostic(metadata.stdout, token),
+                "stderr": redact_diagnostic(metadata.stderr, token)}
+        except subprocess.SubprocessError as error:
+            report["claude_registry_error"] = redact_diagnostic(str(error), token)
+        try:
+            collect_daemon_logs(aos_home, evidence, token)
+        except (OSError, ValueError) as error:
+            report["telemetry_error"] = redact_diagnostic(str(error), token)
         # The daemon's own open stderr can be an unlinked private boot log.
         # Read only a bounded regular file belonging to the already verified
         # current-user RC process, never pipes, state volumes, or key files.

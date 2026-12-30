@@ -222,6 +222,25 @@ class FailureDiagnosticTests(unittest.TestCase):
             self.assertNotIn(secret, redacted)
         self.assertIn("redacted", redacted)
 
+    def test_telemetry_is_bounded_redacted_and_does_not_follow_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "home"
+            logs = home / "runtime/log"
+            logs.mkdir(parents=True)
+            evidence = Path(directory) / "evidence"
+            evidence.mkdir()
+            token = "a" * 64
+            (logs / "astrid.2026-12-30.log").write_text("x" * (300 * 1024) + token)
+            (logs / "keys.json").write_text("not telemetry")
+            rc.collect_daemon_logs(home, evidence, token)
+            output = (evidence / "rc1-hook-failure-telemetry-0.log").read_text()
+            self.assertNotIn(token, output)
+            self.assertLessEqual(len(output), 256 * 1024)
+            self.assertEqual(len(list(evidence.iterdir())), 1)
+            (logs / "astrid.2026-12-31.log").symlink_to(logs / "keys.json")
+            with self.assertRaises(OSError):
+                rc.collect_daemon_logs(home, evidence, token)
+
     def test_missing_adapter_credential_does_not_mint_or_call_hook(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

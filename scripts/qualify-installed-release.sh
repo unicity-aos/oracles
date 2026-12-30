@@ -126,9 +126,16 @@ export AOS_HOST=claude
 export AOS_HOOK_OUTPUT_FORMAT=json
 cmp "$receipt" "$evidence/candidate-receipt.toml"
 test "$(cat "$plugin/.aos-oracle-version")" = "$version"
+hook_status=0
 printf '{"session_id":"release-qualification","prompt":"release smoke"}\n' \
   | "$plugin/bin/aos-up" hook user_prompt_submit --ensure-runtime \
-  >"$evidence/hook-reply.json" 2>"$evidence/hook-stderr.log"
+  >"$evidence/hook-reply.json" 2>"$evidence/hook-stderr.log" || hook_status=$?
+if [[ $hook_status -ne 0 ]]; then
+  if [[ -n "$rc1_bundle" ]]; then
+    python3 "$rc1_checker" diagnose-hook "$rc1_bundle" "$AOS_HOME" "$PWD" "$evidence" || true
+  fi
+  exit "$hook_status"
+fi
 python3 "$checker" hook "$evidence/hook-reply.json" allow
 "$AOS_BIN_DIR/aos" status --json >"$evidence/status-after-hook.json"
 python3 "$checker" state "$evidence/status-after-hook.json" running

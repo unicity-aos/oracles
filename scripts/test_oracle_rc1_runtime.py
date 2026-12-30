@@ -213,5 +213,53 @@ class LifecycleSeamTests(unittest.TestCase):
         self.assertIn('require_state stopped "$evidence/status-stable-before-rc1.json"', script)
 
 
+class FailureDiagnosticTests(unittest.TestCase):
+    def test_credential_and_prompt_are_redacted(self):
+        token = "a" * 64
+        raw = f'prompt="release smoke" token="{token}" Authorization: Bearer secret-bearer-value'
+        redacted = rc.redact_diagnostic(raw, token)
+        for secret in [token, "release smoke", "secret-bearer-value"]:
+            self.assertNotIn(secret, redacted)
+        self.assertIn("redacted", redacted)
+
+    def test_missing_adapter_credential_does_not_mint_or_call_hook(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            evidence = root / "evidence"
+            evidence.mkdir()
+            home = root / "aos"
+            status = subprocess.CompletedProcess(["aos"], 0, '{"state":"running"}', "")
+            def binding(bundle, status_path, output):
+                output.write_text('{"pid":42}')
+            with mock.patch.object(rc.subprocess, "run", return_value=status) as run, mock.patch.object(
+                    rc, "record_binding", side_effect=binding):
+                rc.diagnose_hook(root / "bundle", home, root, evidence)
+            report = json.loads((evidence / "hook-direct-diagnostic.json").read_text())
+            self.assertIn("existing private session credential is unavailable", report["diagnostic_error"])
+            self.assertNotIn("exit", report)
+            self.assertEqual(run.call_count, 1)
+            self.assertFalse((home / "cache").exists())
+
+    def test_successful_diagnostic_cannot_mask_failed_strict_adapter(self):
+        source = (Path(__file__).parent / "qualify-installed-release.sh").read_text()
+        block = source[source.index("hook_status=0"):source.index('python3 "$checker" hook')]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plugin = root / "plugin/bin"
+            plugin.mkdir(parents=True)
+            adapter = plugin / "aos-up"
+            adapter.write_text('#!/bin/sh\necho "AOS rejected hook" >&2\nexit 7\n')
+            adapter.chmod(0o700)
+            script = ('set -euo pipefail\nplugin=$1; evidence=$2; rc1_bundle=$2; '
+                      'rc1_checker=unused; AOS_HOME=$2\n'
+                      'python3() { printf called > "$evidence/diagnostic-called"; return 0; }\n'
+                      + block + '\nprintf PASS > "$evidence/wrong-pass"\n')
+            result = subprocess.run(["bash", "-c", script, "diagnostic-contract", str(root / "plugin"), str(root)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 7)
+            self.assertTrue((root / "diagnostic-called").exists())
+            self.assertFalse((root / "wrong-pass").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

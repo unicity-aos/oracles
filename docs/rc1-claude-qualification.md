@@ -43,7 +43,12 @@ reply, stopped teardown, and workspace cleanup gates remain active.
 
 Evidence includes the accepted AOS channel, prior/candidate receipts, producer
 identity, per-phase runtime bindings and status, logs, and the final result.
-PASS is emitted only after successful teardown. Native runtime calls receive
+PASS is emitted only after successful teardown. If the strict adapter fails,
+failure-only diagnostics may repeat the same real AOS hook command with the
+adapter's existing private session credential and collect bounded stderr from
+the verified owned daemon. Known credential and synthetic prompt values are
+redacted. This diagnostic never replaces the failed adapter result or turns
+that journey into a pass; it makes no provider or executable substitution. Native runtime calls receive
 no GitHub or Actions/OIDC credentials from the qualification step.
 
 This checks the real adapter and runtime, not a physical reboot or host GUI.

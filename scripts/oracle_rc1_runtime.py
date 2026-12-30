@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import stat
 import shutil
 import subprocess
 import tarfile
@@ -189,6 +191,73 @@ def record_binding(root: Path, status_path: Path, output: Path, previous: Path |
     output.write_text(json.dumps(identity, indent=2) + "\n")
 
 
+def redact_diagnostic(text: str, token: str) -> str:
+    if token:
+        text = text.replace(token, "[credential redacted]")
+    text = text.replace("release smoke", "[synthetic prompt redacted]")
+    text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~-]+", "Bearer [credential redacted]", text)
+    return re.sub(r'(?i)(authorization|api[_-]?key|token)([\s\"\':=]+)([A-Za-z0-9._-]{16,})',
+                  r'\1\2[credential redacted]', text)
+
+
+def diagnose_hook(root: Path, aos_home: Path, workspace: Path, evidence: Path) -> None:
+    """Repeat the same real authenticated AOS call only after the adapter failed.
+
+    This never replaces the adapter gate or turns failure into qualification.
+    No runtime/provider wrapper, pack edit, or new authentication token is used.
+    """
+    report = {"scope": "failure-only diagnostics; not a compatibility pass"}
+    token = ""
+    try:
+        aos = aos_home / "bin/aos"
+        status = subprocess.run([str(aos), "status", "--json"], text=True,
+                                capture_output=True, check=True, timeout=30)
+        status_file = evidence / "status-hook-failure.json"
+        status_file.write_text(status.stdout)
+        binding = evidence / "rc1-binding-hook-failure.json"
+        record_binding(root, status_file, binding)
+        identity = json.loads(binding.read_text(), object_pairs_hook=unique_fields)
+        # Same session derivation and cached credential as the packaged
+        # Claude adapter for the qualifier's fixed synthetic payload.
+        session = os.environ.get("ASTRID_SESSION_ID") or (
+            "claude-" + hashlib.sha256(b"release-qualification").hexdigest())
+        require(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session) is not None, "invalid diagnostic session")
+        credential = aos_home / "cache/oracles/hooks/claude" / f"{session}.token"
+        require(credential.is_file() and not credential.is_symlink() and
+                credential.stat().st_uid == os.getuid() and
+                stat.S_IMODE(credential.stat().st_mode) == 0o600,
+                "adapter's existing private session credential is unavailable")
+        token = credential.read_text().strip()
+        require(re.fullmatch(r"[A-Fa-f0-9]{32,128}", token) is not None, "invalid cached session credential")
+        checksum = subprocess.run(["cksum"], input=str(workspace) + "\n", text=True,
+                                  capture_output=True, check=True, timeout=10).stdout.split()[0]
+        payload = json.dumps({"session_id": "release-qualification", "prompt": "release smoke"})
+        command = [str(aos), "--principal", "claude-code", "hook", "--host", "claude",
+                   "--session", session, "--event", "user_prompt_submit", "--workspace",
+                   "cwd-" + checksum, "--format", "json"]
+        response = subprocess.run(command, input=payload, text=True, capture_output=True,
+                                  env={**os.environ, "ASTRID_HOOK_TOKEN": token}, timeout=30)
+        report.update(exit=response.returncode,
+                      stderr=redact_diagnostic(response.stderr, token),
+                      stdout_bytes=len(response.stdout.encode()), runtime_binding=identity)
+        # The daemon's own open stderr can be an unlinked private boot log.
+        # Read only a bounded regular file belonging to the already verified
+        # current-user RC process, never pipes, state volumes, or key files.
+        fd = os.open(f"/proc/{identity['pid']}/fd/2", os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            metadata = os.fstat(fd)
+            require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid(),
+                    "verified daemon stderr is not an owned regular file")
+            os.lseek(fd, max(0, metadata.st_size - 256 * 1024), os.SEEK_SET)
+            text = os.read(fd, 256 * 1024).decode(errors="replace")
+            (evidence / "rc1-hook-failure-daemon.log").write_text(redact_diagnostic(text, token))
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        report["diagnostic_error"] = redact_diagnostic(str(error), token)
+    (evidence / "hook-direct-diagnostic.json").write_text(json.dumps(report, indent=2) + "\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -201,13 +270,20 @@ def main() -> None:
     binding.add_argument("status", type=Path)
     binding.add_argument("output", type=Path)
     binding.add_argument("--previous", type=Path)
+    diagnostic = sub.add_parser("diagnose-hook")
+    diagnostic.add_argument("bundle", type=Path)
+    diagnostic.add_argument("aos_home", type=Path)
+    diagnostic.add_argument("workspace", type=Path)
+    diagnostic.add_argument("evidence", type=Path)
     args = parser.parse_args()
     if args.command == "fetch":
         fetch(args.output)
     elif args.command == "verify-staged":
         print(verify_staged(args.bundle)[0])
-    else:
+    elif args.command == "record-binding":
         record_binding(args.bundle, args.status, args.output, args.previous)
+    else:
+        diagnose_hook(args.bundle, args.aos_home, args.workspace, args.evidence)
 
 
 if __name__ == "__main__":

@@ -3,12 +3,23 @@
 set -euo pipefail
 
 [[ $(uname -s) == Linux ]] || { echo 'qualification requires Linux' >&2; exit 1; }
-[[ $# == 2 ]] || { echo "usage: $0 <verified-assets> <evidence-directory>" >&2; exit 2; }
+[[ $# == 2 || ( $# == 4 && ${3:-} == --rc1-runtime ) ]] || {
+  echo "usage: $0 <verified-assets> <evidence-directory> [--rc1-runtime VERIFIED_BUNDLE]" >&2
+  exit 2
+}
+# Baseline AOS and prior Oracle provisioning must use the ordinary signed product.
+unset UNICITY_AOS_RUNTIME_BIN
+rc1_bundle=${4:-}
 repo_root=$(cd "$(dirname "$0")/.." && pwd -P)
 assets=$(cd "$1" && pwd -P)
 mkdir -p "$2"
 evidence=$(cd "$2" && pwd -P)
 version=$(cat "$repo_root/release/oracle-version")
+rc1_checker="$repo_root/scripts/oracle_rc1_runtime.py"
+if [[ -n "$rc1_bundle" ]]; then
+  rc1_bin=$(python3 "$rc1_checker" verify-staged "$rc1_bundle")
+  cp "$rc1_bundle/producer.json" "$evidence/rc1-producer.json"
+fi
 work=$(mktemp -d)
 export HOME="$work/home"
 export AOS_HOME="$HOME/.aos"
@@ -46,6 +57,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
+verify_rc1_binding() {
+  [[ -n "${rc1_bundle:-}" ]] || return 0
+  local phase=$1 previous=${2:-}
+  "$AOS_BIN_DIR/aos" status --json >"$evidence/status-rc1-$phase.json"
+  local args=(record-binding "$rc1_bundle" "$evidence/status-rc1-$phase.json" "$evidence/rc1-binding-$phase.json")
+  if [[ -n "$previous" ]]; then args+=(--previous "$evidence/rc1-binding-$previous.json"); fi
+  python3 "$rc1_checker" "${args[@]}"
+}
+
 # The caller must authenticate every rehearsal asset before this script.
 # Local assets select the already verified candidate without widening the
 # public installer's release signing identity.
@@ -66,11 +86,22 @@ sh "$repo_root/install.sh" --host claude --skip-host-plugin --yes --no-install-a
 cp "$AOS_HOME/extensions/oracles/claude/current/Receipt.toml" "$evidence/prior-receipt.toml"
 python3 "$checker" receipt "$evidence/prior-receipt.toml" 2026.10.2
 
+if [[ -n "$rc1_bundle" ]]; then
+  "$AOS_BIN_DIR/aos" --principal default stop >"$evidence/stable-stop-before-rc1.log" 2>&1
+  require_state stopped "$evidence/status-stable-before-rc1.json"
+  # This is the published AOS package-manager override, not a rewritten signed
+  # product inventory. Distro Apply's bundled-runtime guard remains enforced.
+  export UNICITY_AOS_RUNTIME_BIN="$rc1_bin/astrid"
+  "$AOS_BIN_DIR/aos" --principal default start >"$evidence/rc1-first-start.log" 2>&1
+  verify_rc1_binding before-upgrade
+fi
+
 install_candidate() {
   sh "$repo_root/install.sh" --host claude --skip-host-plugin --yes --no-install-aos \
     --oracle-version "$version" --local-assets "$work/local-assets"
 }
 install_candidate >"$evidence/upgrade.log" 2>&1
+verify_rc1_binding after-upgrade
 receipt="$AOS_HOME/extensions/oracles/claude/current/Receipt.toml"
 python3 "$checker" receipt "$receipt" "$version"
 cp "$receipt" "$evidence/candidate-receipt.toml"
@@ -79,8 +110,10 @@ require_state stopped "$evidence/status-before-restart.json"
 "$AOS_BIN_DIR/aos" --principal default start >"$evidence/cold-start.log" 2>&1
 "$AOS_BIN_DIR/aos" status --json >"$evidence/status-after-restart.json"
 python3 "$checker" state "$evidence/status-after-restart.json" running
+verify_rc1_binding after-restart after-upgrade
 install_candidate >"$evidence/repair.log" 2>&1
 cmp "$receipt" "$evidence/candidate-receipt.toml"
+verify_rc1_binding after-repair
 
 # Exercise hook-owned restart with retained state through the real adapter.
 "$AOS_BIN_DIR/aos" --principal default stop >"$evidence/stop-before-hook.log" 2>&1
@@ -99,4 +132,5 @@ printf '{"session_id":"release-qualification","prompt":"release smoke"}\n' \
 python3 "$checker" hook "$evidence/hook-reply.json" allow
 "$AOS_BIN_DIR/aos" status --json >"$evidence/status-after-hook.json"
 python3 "$checker" state "$evidence/status-after-hook.json" running
+verify_rc1_binding after-hook after-repair
 journey_passed=1

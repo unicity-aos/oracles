@@ -1,0 +1,80 @@
+name: Oracle Claude compatibility with Astrid RC1
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/rc1-claude-hook-compat]
+    paths:
+      - '.github/workflows/rc1-claude-compatibility.yml'
+      - 'scripts/oracle_rc1_runtime.py'
+      - 'scripts/test_oracle_rc1_runtime.py'
+      - 'scripts/qualify-installed-release.sh'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compatible:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Require the canonical workflow identity
+        run: |
+          python3 - <<'PY'
+          import os
+          prefix = 'unicity-aos/oracles/.github/workflows/rc1-claude-compatibility.yml@refs/heads/'
+          if os.environ['GITHUB_WORKFLOW_REF'] not in (prefix + 'main', prefix + 'ci/rc1-claude-hook-compat'):
+              raise SystemExit('unexpected compatibility workflow identity')
+          PY
+      - name: Exercise producer and lifecycle regressions
+        run: |
+          python3 scripts/test_oracle_rc1_runtime.py
+          python3 scripts/test_installed_qualification.py
+      - name: Authenticate the fixed RC using this repository token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p qualification-evidence
+          status=0
+          python3 scripts/oracle_rc1_runtime.py fetch "$RUNNER_TEMP/oracle-rc1-runtime" || status=$?
+          if [[ -f "$RUNNER_TEMP/oracle-rc1-runtime/producer.json" ]]; then
+            cp "$RUNNER_TEMP/oracle-rc1-runtime/producer.json" qualification-evidence/rc1-producer.json
+          fi
+          exit "$status"
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: '1.94.0'
+      - name: Install pinned BLAKE3 tool
+        run: cargo install b3sum --locked --version 1.8.5
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Build the real Oracle candidate assets
+        run: scripts/oracle-release-assets.sh build artifacts
+      - name: Sign and verify every candidate asset
+        env:
+          COSIGN_YES: 'true'
+        run: |
+          scripts/oracle-release-assets.sh sign artifacts "https://github.com/$GITHUB_WORKFLOW_REF"
+          scripts/oracle-release-assets.sh inventory artifacts expected-assets.txt
+      - name: Qualify retained-home upgrade and strict Claude hook on RC1
+        timeout-minutes: 30
+        run: |
+          unset GH_TOKEN GITHUB_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          scripts/qualify-installed-release.sh artifacts qualification-evidence --rc1-runtime "$RUNNER_TEMP/oracle-rc1-runtime"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: oracle-claude-rc1-${{ github.sha }}
+          path: qualification-evidence/*
+          if-no-files-found: warn
+          retention-days: 7

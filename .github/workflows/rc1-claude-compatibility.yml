@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   compatible:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 40
     permissions:
       contents: read
@@ -52,6 +52,24 @@ jobs:
             cp "$RUNNER_TEMP/oracle-rc1-runtime/producer.json" qualification-evidence/rc1-producer.json
           fi
           exit "$status"
+      - name: Install supported Linux host prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap apparmor-profiles fuse3
+          bwrap --help > qualification-evidence/bwrap-help.txt
+          grep -F -- '--bind-fd ' qualification-evidence/bwrap-help.txt
+          grep -F -- '--ro-bind-fd ' qualification-evidence/bwrap-help.txt
+          test ! -u "$(command -v bwrap)"
+          if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
+             [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
+            profile=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+            test -f "$profile"
+            sudo install -m 0644 "$profile" /etc/apparmor.d/bwrap-userns-restrict
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          fi
+          if [[ ! -c /dev/fuse ]]; then sudo modprobe fuse; fi
+          test -c /dev/fuse
+          sudo chmod 0666 /dev/fuse
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: '1.94.0'

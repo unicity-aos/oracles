@@ -55,8 +55,12 @@ jobs:
           exit "$status"
       - name: Install supported Linux host prerequisites
         run: |
+          set -x
+          cat /etc/os-release
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap apparmor-profiles fuse3
+          stat -c '%U:%G %a %n' "$(command -v bwrap)"
+          dpkg-query -L apparmor-profiles
           bwrap --help > qualification-evidence/bwrap-help.txt
           grep -F -- '--bind-fd ' qualification-evidence/bwrap-help.txt
           grep -F -- '--ro-bind-fd ' qualification-evidence/bwrap-help.txt

@@ -1,6 +1,8 @@
-# Oracle Claude compatibility with Astrid RC1
+# Oracle Claude compatibility with Astrid RC2
 
-The dedicated workflow tests the fixed Astrid `v2027.1.0-rc.1` GNU x86_64
+Legacy `rc1` filenames and evidence field names are retained; the fixed producer pin below is RC2.
+
+The dedicated workflow tests the fixed Astrid `v2027.1.0-rc.2` GNU x86_64
 archive with the real Oracle candidate and published stable AOS. It does not
 change either product's production runtime pin or signed release inventory.
 The native Ubuntu job, matching the existing signed rehearsal, installs distro Bubblewrap, its supported AppArmor
@@ -22,6 +24,15 @@ scripts. The verification identity is this canonical compatibility workflow's
 actual main or review-branch identity. This is caller-authenticated rehearsal
 material passed through the existing local-assets interface, not an expansion
 of the public installer's accepted release-signing identities.
+
+The RC2 compatibility job also downloads the current published Oracle release,
+verifies all six primary assets against that exact tag's canonical release
+workflow Sigstore identity and signed timestamps, checks the exact inventory
+and BLAKE3 manifest, and requires every primary payload to equal the deterministic
+rebuild byte-for-byte before installation. Rehearsal signatures may differ;
+product payloads may not. A changed or unavailable published payload fails this
+job rather than allowing an assumed source equivalence. Evidence records the
+published signing identity and asset SHA256 values.
 
 The ordinary qualification script first clears any runtime override, installs
 published stable AOS, and provisions the real prior Oracle 2026.10.2. Only after

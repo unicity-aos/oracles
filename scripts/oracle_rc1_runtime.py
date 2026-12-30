@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Authenticate the fixed Astrid RC1 and check its real AOS daemon binding."""
+"""Authenticate the fixed Astrid RC2 and check its real AOS daemon binding."""
 from __future__ import annotations
 
 import argparse
@@ -17,14 +17,14 @@ import zipfile
 from check_installed_qualification import unique_fields
 
 REPOSITORY = "astrid-runtime/astrid"
-SOURCE = "c6f8189fd8a95b3f8f8095dc51fc74e904bd6fa8"
-TAG = "v2027.1.0-rc.1"
-TAG_OBJECT = "cc5cf3349d390a03eba18295f5554ad7e8450c51"
-RUN = 52714427471
-ARTIFACT = 18225324313
-ZIP_SHA256 = "5cf542e81aec8cd812c9003e373f12e490c12b899963a873b016e8b8cab0f9a0"
-ARCHIVE_SHA256 = "5b415c3eb6349135a8f2c26aac55cd8eaa5784d83528e32a195d979cbd96c04c"
-VERSION = "2027.1.0-rc.1"
+SOURCE = "b08d1a55f66b585133d6b59781855add75933429"
+TAG = "v2027.1.0-rc.2"
+TAG_OBJECT = "473d4f27ecb7690e061b5ffae3c587f349b141af"
+RUN = 52771132070
+ARTIFACT = 18250078745
+ZIP_SHA256 = "df18e9b688c89800c510f46da8001d623271f9d76d6f5370a8235242add2ca10"
+ARCHIVE_SHA256 = "8a30ed0df7aa95ff87798f1e924df3f9818a42e51bd9409b1f5a0a79acfcb1f5"
+VERSION = "2027.1.0-rc.2"
 TARGET = "x86_64-unknown-linux-gnu"
 ARCHIVE = f"astrid-{VERSION}-{TARGET}.tar.gz"
 ROOT = ARCHIVE.removesuffix(".tar.gz")

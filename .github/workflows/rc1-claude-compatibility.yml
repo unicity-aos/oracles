@@ -56,21 +56,27 @@ jobs:
       - name: Install supported Linux host prerequisites
         run: |
           set -x
-          cat /etc/os-release
+          cat /etc/os-release | tee qualification-evidence/host-os-release.txt
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap apparmor-profiles fuse3
-          stat -c '%U:%G %a %n' "$(command -v bwrap)"
-          dpkg-query -L apparmor-profiles
-          bwrap --help > qualification-evidence/bwrap-help.txt
+          dpkg-query -W bubblewrap apparmor apparmor-profiles fuse3 | tee qualification-evidence/host-packages.txt
+          dpkg-query -S /usr/bin/bwrap
+          stat -c '%U:%G %a %n' /usr/bin/bwrap
+          /usr/bin/bwrap --help > qualification-evidence/bwrap-help.txt
           grep -F -- '--bind-fd ' qualification-evidence/bwrap-help.txt
           grep -F -- '--ro-bind-fd ' qualification-evidence/bwrap-help.txt
-          test ! -u "$(command -v bwrap)"
           if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
              [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
-            profile=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
-            test -f "$profile"
-            sudo install -m 0644 "$profile" /etc/apparmor.d/bwrap-userns-restrict
-            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+            profile=/etc/apparmor.d/bwrap-userns-restrict
+            if [[ -f "$profile" ]]; then
+              dpkg-query -S "$profile"
+            else
+              packaged=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+              test -f "$packaged"
+              dpkg-query -S "$packaged"
+              sudo install -m 0644 "$packaged" "$profile"
+            fi
+            sudo apparmor_parser -r "$profile"
           fi
           if [[ ! -c /dev/fuse ]]; then sudo modprobe fuse; fi
           test -c /dev/fuse
